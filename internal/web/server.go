@@ -4,6 +4,7 @@ package web
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -226,6 +227,9 @@ type settingsResponse struct {
 	APIPassphraseConfigured bool   `json:"apiPassphraseConfigured"`
 	APIKeySource            string `json:"apiKeySource"` // "startup" | "settings" | "none"
 	APIKeyOverride          bool   `json:"apiKeyOverride"`
+	// APICredsError 密文无法解密时的原因（密钥丢失/不匹配/密文损坏）。
+	// 非空表示 settings.json 里仍有密文，但当前进程无法使用，需重新填写或清除。
+	APICredsError string `json:"apiCredsError,omitempty"`
 	// RestartRequired 本次保存了凭证但进程未接入运行期客户端，需重启生效。
 	RestartRequired bool `json:"restartRequired,omitempty"`
 }
@@ -448,6 +452,8 @@ h1 { margin:0; font-family:var(--font-display); font-weight:800; font-size:30px;
 .flash { padding:8px 24px; font-family:var(--font-mono); font-size:11px; border-bottom:var(--line); background:var(--paper); }
 .flash.is-ok { background:#E6F3E9; }
 .flash.is-err { background:var(--red); color:var(--paper); }
+.warn-strip { margin:12px 24px 0; border:3px solid var(--ink); background:var(--amber); padding:8px 12px; font-family:var(--font-mono); font-size:11px; line-height:1.65; white-space:pre-wrap; word-break:break-word; box-shadow:var(--shadow-sm); }
+.warn-strip b { font-family:var(--font-display); font-size:12px; }
 
 /* ── tabs ── */
 .tabs { display:flex; align-items:flex-end; gap:0; padding:12px 24px 0; border-bottom:var(--line); background:var(--mint); }
@@ -636,6 +642,9 @@ h1 { margin:0; font-family:var(--font-display); font-weight:800; font-size:30px;
 .set-section .omfield input[type="password"] { letter-spacing:.08em; }
 .set-hint { font-family:var(--font-mono); font-size:10px; line-height:1.65; opacity:.6; }
 .set-mono { font-family:var(--font-mono); font-size:11px; line-height:1.9; white-space:pre-line; }
+.api-actions { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+.set-secrets { margin-top:8px; padding:10px 12px; border:2px dashed var(--red); background:var(--paper); font-family:var(--font-mono); font-size:11px; line-height:1.8; white-space:pre-wrap; word-break:break-all; }
+.set-secrets.hidden { display:none !important; }
 #posBody { white-space:pre-wrap; max-height:52vh; overflow:auto; background:var(--paper); border:2px solid var(--ink); padding:12px; margin:0; }
 .set-section .chip { align-self:flex-start; }
 .set-section #setLogout { background:var(--paper); }
@@ -769,6 +778,7 @@ input:focus-visible { outline:none; box-shadow:inset 0 0 0 2px var(--ink); }
       </div>
     </header>
     <div class="flash hidden" id="flash"></div>
+    <div class="warn-strip hidden" id="warnStrip"></div>
     <nav class="tabs">
       <button class="tab is-active" data-tab="decisions">对比决策</button>
       <button class="tab" data-tab="chain">完整期权链</button>
@@ -877,8 +887,12 @@ input:focus-visible { outline:none; box-shadow:inset 0 0 0 2px var(--ink); }
         <label class="omfield"><span>API Key</span><input id="setAPIKey" type="password" autocomplete="off" spellcheck="false" placeholder="留空不修改" maxlength="128"></label>
         <label class="omfield"><span>API Secret</span><input id="setAPISecret" type="password" autocomplete="new-password" spellcheck="false" placeholder="留空不修改" maxlength="128"></label>
         <label class="omfield"><span>Passphrase</span><input id="setAPIPass" type="password" autocomplete="new-password" spellcheck="false" placeholder="留空不修改" maxlength="128"></label>
-        <div class="set-hint">三项需同时填写；保存后立即用新凭证签名（DCY 产品下一次轮询生效，最长 30s）。启动参数 / 环境变量优先于本页。</div>
-        <button class="chip" id="setAPIClear" type="button">清除已保存凭证</button>
+        <div class="set-hint">三项需同时填写；Passphrase 是创建 API Key 时自己设置的口令（不是 Web 授权码），保存时会去掉首尾空格。保存时以 AES-256-GCM 加密写入 settings.json（主密钥在 credentials.key 或 COINOPTION_MASTER_KEY），保存后立即用新凭证签名（DCY 产品下一次轮询生效，最长 30s）。启动参数 / 环境变量优先于本页。若保存后 DCY 仍不可用，看页面顶部告警：常见 50105 Passphrase 不对、50110 IP 不在白名单、50113 权限不足。</div>
+        <div class="api-actions">
+          <button class="chip" id="setAPIReveal" type="button">查看已保存凭证（本机）</button>
+          <button class="chip" id="setAPIClear" type="button">清除已保存凭证</button>
+        </div>
+        <pre class="set-secrets hidden" id="setAPISecrets"></pre>
       </div>
       <div class="set-section">
         <div class="mono-label">风控上限（生效中）</div>
@@ -963,6 +977,7 @@ let authEnabled = false;
 let setAutoOn = false;
 let setAutoTouched = false; // 只有用户在本弹窗里动过 auto 才回写，避免覆盖侧栏开关
 let setData = null;
+let apiSecretsTimer = null;
 
 const MONTHS = ["JAN","FEB","MAR","APR","MAY","JUN","JUL","AUG","SEP","OCT","NOV","DEC"];
 const WEEKDAYS = ["SUN","MON","TUE","WED","THU","FRI","SAT"];
@@ -1325,6 +1340,7 @@ function logout() {
 }
 function openSettings() {
   setNote("");
+  hideAPISecrets();
   fetch("/api/settings", { cache: "no-store" })
     .then(function (r) {
       if (r.status === 401) { location.replace("/login"); throw new Error("会话已失效"); }
@@ -1415,22 +1431,33 @@ function renderAPIStatus() {
   const d = setData || {};
   const el = $("setAPIStatus");
   const override = !!d.apiKeyOverride;
+  const bad = !!d.apiCredsError;
   if (override) {
     el.textContent = "当前使用启动参数 / 环境变量中的凭证（优先级最高），本页不可覆盖。";
+  } else if (bad) {
+    el.textContent = "⚠ " + d.apiCredsError +
+      (d.apiKeyConfigured
+        ? "（当前进程仍在使用已加载到内存的凭证）"
+        : "。请重新填写三项，或点下方「清除已保存凭证」删掉旧密文。");
+    el.style.color = "var(--red)";
   } else if (d.apiKeyConfigured) {
-    el.textContent = "已配置：" + (d.apiKeyMasked || "••••") + " · Secret / Passphrase 已保存（不回显）";
+    el.textContent = "已配置：" + (d.apiKeyMasked || "••••") + " · Secret / Passphrase 已加密保存（默认不回显，可点下方「查看已保存凭证」核对）";
   } else {
-    el.textContent = "未配置。填写三项并保存后，DCY / 私有接口即可使用。";
+    el.textContent = "未配置。填写三项并保存后，DCY / 私有接口即可使用（密文落盘，不回显 Secret）。";
   }
+  if (!bad) el.style.color = "";
   ["setAPIKey", "setAPISecret", "setAPIPass"].forEach(function (id) {
     const input = $(id);
     input.value = "";
     input.disabled = override;
-    input.placeholder = override ? "由启动参数/环境变量提供" : (d.apiKeyConfigured ? "留空不修改" : "填写后保存");
+    input.placeholder = override ? "由启动参数/环境变量提供" : (d.apiKeyConfigured || bad ? "留空不修改" : "填写后保存");
   });
-  $("setAPIClear").classList.toggle("hidden", override || !d.apiKeyConfigured);
+  $("setAPIClear").classList.toggle("hidden", override || (!d.apiKeyConfigured && !bad));
+  $("setAPIReveal").classList.toggle("hidden", override || !d.apiKeyConfigured);
+  if (override || bad || !d.apiKeyConfigured) hideAPISecrets();
 }
 function closeSettings() {
+  hideAPISecrets();
   $("settingsModal").classList.add("hidden");
 }
 // ── 持仓 ──
@@ -1506,8 +1533,8 @@ function renderGuide(g) {
   });
 }
 function clearAPICreds() {
-  if (!setData || !setData.apiKeyConfigured) return;
-  if (!window.confirm("清除 settings.json 中保存的 API 凭证？当前进程会立即失去私有接口权限（除非凭证来自启动参数/环境变量）。")) return;
+  if (!setData || (!setData.apiKeyConfigured && !setData.apiCredsError)) return;
+  if (!window.confirm("清除 settings.json 中保存的 API 凭证密文？当前进程会立即失去私有接口权限（除非凭证来自启动参数/环境变量）。")) return;
   const btn = $("setAPIClear");
   btn.disabled = true;
   setNote("清除中…");
@@ -1521,10 +1548,54 @@ function clearAPICreds() {
   }).then(function (res) {
     if (!res.ok) throw new Error(res.j.error || "清除失败");
     setData = res.j;
+    hideAPISecrets();
     renderAPIStatus();
     setNote("✓ 已清除保存的 API 凭证", false);
     setFlash("✓ 已清除保存的 API 凭证", false);
     refresh();
+  }).catch(function (e) {
+    setNote("✗ " + e.message, true);
+  }).then(function () { btn.disabled = false; });
+}
+// 本机核对：显示 settings.json 里解密后的明文凭证，确认保存/解密是否与输入一致。
+// 仅 loopback 可用，60 秒自动隐藏；关闭设置弹窗立即清除。
+function hideAPISecrets() {
+  const el = $("setAPISecrets");
+  if (el) {
+    el.textContent = "";
+    el.classList.add("hidden");
+  }
+  if (apiSecretsTimer) {
+    clearTimeout(apiSecretsTimer);
+    apiSecretsTimer = null;
+  }
+}
+function revealAPICreds() {
+  if (!setData || !setData.apiKeyConfigured) return;
+  if (!window.confirm("将在页面上显示明文 API Key / Secret / Passphrase（仅本机、仅本次，60 秒后自动隐藏）。请确认没有他人围观或录屏。")) return;
+  const btn = $("setAPIReveal");
+  btn.disabled = true;
+  setNote("读取已保存凭证…");
+  fetch("/api/settings/credentials", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ confirm: true })
+  }).then(function (r) {
+    if (r.status === 401) { location.replace("/login"); throw new Error("会话已失效"); }
+    return r.json().catch(function () { return {}; }).then(function (j) { return { ok: r.ok, j: j }; });
+  }).then(function (res) {
+    if (!res.ok) throw new Error(res.j.error || "读取失败");
+    const j = res.j;
+    const el = $("setAPISecrets");
+    el.textContent =
+      "API Key     (" + j.keyLength + " 字符): " + j.apiKey + "\n" +
+      "API Secret  (" + j.secretLength + " 字符): " + j.apiSecret + "\n" +
+      "Passphrase  (" + j.passphraseLength + " 字符): " + j.apiPassphrase +
+      "\n\n如果以上与你输入完全一致，OKX 仍报 50105：这把 Key 的 Passphrase 不是该值（创建时设了另一个，或 Key 已重建），需要重新创建 API Key。";
+    el.classList.remove("hidden");
+    setNote("⚠ 明文已显示，60 秒后自动隐藏；请勿截图/外发", true);
+    if (apiSecretsTimer) clearTimeout(apiSecretsTimer);
+    apiSecretsTimer = setTimeout(hideAPISecrets, 60000);
   }).catch(function (e) {
     setNote("✗ " + e.message, true);
   }).then(function () { btn.disabled = false; });
@@ -1605,6 +1676,17 @@ function saveSettings() {
   }).then(function () { btn.disabled = false; });
 }
 
+// shortWarn 从复合 warn 中挑出 DCY 相关的一条并截断，放进空状态/元信息。
+function shortWarn(w, max) {
+  w = String(w || "").trim();
+  if (!w) return "";
+  const parts = w.split("; ");
+  const dcy = parts.find(function (p) { return p.indexOf("双币赢") >= 0 || p.indexOf("DCY") >= 0; });
+  let s = dcy || w;
+  s = s.replace(/^双币赢不可用.*?→\s*/, "");
+  const lim = max || 180;
+  return s.length > lim ? s.slice(0, lim - 1) + "…" : s;
+}
 function renderMeta(j) {
   curMode = j.mode || "read-only";
   tradeEnabled = !!j.tradeEnabled;
@@ -1640,15 +1722,26 @@ function renderMeta(j) {
   $("segExec").style.width = (buy / total * 100) + "%";
   $("segSub").style.width = (sub / total * 100) + "%";
   $("segUnaligned").style.width = (unal / total * 100) + "%";
+  const warn = (j.warn || "").trim();
   const meta = (j.uly || "-") + " · 现货 " + fmtNum(j.spotPrice) +
     " · 期权 " + (j.optionCount == null ? "-" : j.optionCount) + " 张" +
-    " · DCY " + (j.dcyAvailable ? (j.dcdCount || 0) + " 产品" : "未接入（需 API Key）") +
+    " · DCY " + (j.dcyAvailable ? (j.dcdCount || 0) + " 产品" : (warn ? "不可用（见上方告警）" : "未接入（需 API Key）")) +
     " · " + wsText() + " · 更新 " + timeHM(j.at);
   $("meta").textContent = meta;
-  // 长告警不挤进元信息行：折成标题旁的红标，完整文本放 title。
+  // 告警不能只藏在 title 里：DCY 拉取失败时把具体原因（50105/50110/50113）直接铺在顶部。
   const warnTag = $("warnTag");
-  warnTag.classList.toggle("hidden", !j.warn);
-  warnTag.title = j.warn || "";
+  warnTag.classList.toggle("hidden", !warn);
+  warnTag.title = warn;
+  warnTag.textContent = "⚠ 数据告警";
+  const strip = $("warnStrip");
+  strip.classList.toggle("hidden", !warn);
+  if (warn) {
+    strip.textContent = "";
+    const b = document.createElement("b");
+    b.textContent = "⚠ DCY / 数据告警：";
+    strip.appendChild(b);
+    strip.appendChild(document.createTextNode(warn));
+  }
   $("sideFoot").textContent = "OKX v5 · " + (j.optionUly || "BTC-USD") + " · 仅供研究，不构成投资建议";
   renderTradeBar();
   renderAuthFoot();
@@ -1982,7 +2075,8 @@ function renderQueue(j, decByOpt) {
     count = ds.length;
     if (!ds.length) {
       q.appendChild(emptyState("本轮没有可展示的决策",
-        j.dcyAvailable ? "调整筛选条件，或切到「完整期权链」看全部合约" : "DCY 需要实盘 API Key（模拟盘无金融产品）"));
+        j.dcyAvailable ? "调整筛选条件，或切到「完整期权链」看全部合约" :
+          ("DCY 不可用：" + (shortWarn(j.warn) || "未配置实盘 API Key，或模拟盘无金融产品"))));
     }
   }
   $("queueCount").textContent = count + " 行";
@@ -2045,7 +2139,8 @@ function renderDecisionDoc(j, doc, rail, log) {
   const d = (j.decisions || []).find(function (x) { return (x.row || {}).productId === selDec; });
   if (!d) {
     doc.appendChild(emptyDoc("本轮没有可执行的决策",
-      "DCY 需要实盘 API Key（模拟盘无金融产品）· 按「完整期权链」可查看全部合约"));
+      (j.dcyAvailable ? "调整筛选条件，或切到「完整期权链」看全部合约" :
+        ("DCY 不可用：" + (shortWarn(j.warn) || "未配置实盘 API Key，或模拟盘无金融产品") + " · 按「完整期权链」查看全部合约"))));
     return false;
   }
   const r = d.row || {};
@@ -2624,6 +2719,7 @@ $("setAuto").addEventListener("click", function () {
 });
 $("setLogout").addEventListener("click", logout);
 $("setAPIClear").addEventListener("click", clearAPICreds);
+$("setAPIReveal").addEventListener("click", revealAPICreds);
 $("settingsModal").addEventListener("click", function (e) { if (e.target === $("settingsModal")) closeSettings(); });
 $("autoFailClose").addEventListener("click", closeAutoFailures);
 $("autoFailOk").addEventListener("click", closeAutoFailures);
@@ -3041,6 +3137,73 @@ func New(fetcher SnapshotFetcher, uly string, addr string, opts ...ServerOption)
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "只支持 GET / POST"})
 		}
 	})
+	// 本机查看已保存的明文凭证：用于核对「我明明填对了，为什么 OKX 还说 Passphrase 错」。
+	// 仅 loopback、仅 POST + confirm、仅整站授权登录后可用；响应 no-store，不写日志。
+	mux.HandleFunc("/api/settings/credentials", func(w http.ResponseWriter, r *http.Request) {
+		if cfg.settings == nil {
+			writeJSON(w, http.StatusNotImplemented, map[string]any{"error": "设置未启用（未接入配置存储）"})
+			return
+		}
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "只支持 POST"})
+			return
+		}
+		if !isLoopbackRequest(r) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "只允许本机（127.0.0.1 / ::1）查看已保存凭证"})
+			return
+		}
+		// 本地反代（nginx 等）会把远端请求的 RemoteAddr 变成 127.0.0.1；
+		// 带转发头一律拒绝，避免「以为只有本机能看」。
+		if r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("Forwarded") != "" {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "检测到反向代理；为避免远端读取明文凭证，已拒绝回显"})
+			return
+		}
+		if !requireJSON(w, r) {
+			return
+		}
+		var req struct {
+			Confirm bool `json:"confirm"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<10)).Decode(&req); err != nil || !req.Confirm {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "需请求体 {\"confirm\":true}"})
+			return
+		}
+		if cfg.apiKeyOverride {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": "当前凭证来自启动参数/环境变量，不在 settings.json；请在启动环境中核对",
+			})
+			return
+		}
+		if cfg.settingsMu != nil {
+			cfg.settingsMu.Lock()
+			defer cfg.settingsMu.Unlock()
+		}
+		st, err := cfg.settings.LoadSettings()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "读取设置失败: " + err.Error()})
+			return
+		}
+		if st.CredsError != "" {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": st.CredsError})
+			return
+		}
+		if st.APIKey == "" || st.APISecret == "" || st.APIPassphrase == "" {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": "尚未保存 API 凭证"})
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store, max-age=0")
+		w.Header().Set("Pragma", "no-cache")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"apiKey":           st.APIKey,
+			"apiSecret":        st.APISecret,
+			"apiPassphrase":    st.APIPassphrase,
+			"apiKeyMasked":     maskAPIKey(st.APIKey),
+			"keyLength":        len(st.APIKey),
+			"secretLength":     len(st.APISecret),
+			"passphraseLength": len(st.APIPassphrase),
+		})
+	})
 	var handler http.Handler = mux
 	if cfg.auth != nil {
 		handler = cfg.auth.wrap(mux)
@@ -3178,8 +3341,13 @@ func handleSaveSettings(w http.ResponseWriter, r *http.Request, cfg serverConfig
 		return
 	}
 	if req.ClearAPIKey != nil && *req.ClearAPIKey {
-		if st.APIKey != "" || st.APISecret != "" || st.APIPassphrase != "" {
+		// 密文解密失败时 st.APIKey 为空，但 st.APICredentials 仍有内容：
+		// 用户点「清除」必须能连密文一起删掉（否则会一直保留坏密钥）。
+		if st.APIKey != "" || st.APISecret != "" || st.APIPassphrase != "" ||
+			st.APICredentials != "" || st.CredsError != "" {
 			st.APIKey, st.APISecret, st.APIPassphrase = "", "", ""
+			st.APICredentials = ""
+			st.CredsError = ""
 			credsChanged = true
 		}
 	} else if req.APIKey != nil || req.APISecret != nil || req.APIPassphrase != nil {
@@ -3225,6 +3393,11 @@ func handleSaveSettings(w http.ResponseWriter, r *http.Request, cfg serverConfig
 	if err := cfg.settings.SaveSettings(st); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "保存设置失败: " + err.Error()})
 		return
+	}
+	// SaveSettings 接收的是值拷贝：重新填写凭证成功后，内存里的 st 还带着
+	// 旧的 CredsError，直接回显会让页面误以为新凭证也不可用。
+	if credsChanged && st.APIKey != "" {
+		st.CredsError = ""
 	}
 	applySettings(cfg, c, st)
 	if st.AutoTrade != prevAuto {
@@ -3358,6 +3531,7 @@ func makeSettingsResponse(cfg serverConfig, st store.Settings) settingsResponse 
 	}
 	resp.APISecretConfigured = st.APISecret != ""
 	resp.APIPassphraseConfigured = st.APIPassphrase != ""
+	resp.APICredsError = st.CredsError
 	if cfg.trader != nil {
 		g := cfg.trader.State()
 		resp.Limits = g.Limits
@@ -3378,6 +3552,12 @@ func maskAPIKey(key string) string {
 		return strings.Repeat("•", len(key))
 	}
 	return key[:4] + "…" + key[len(key)-4:]
+}
+
+// isLoopbackRequest 判断请求是否来自本机（凭证回显只允许 loopback）。
+func isLoopbackRequest(r *http.Request) bool {
+	ip := net.ParseIP(clientIP(r))
+	return ip != nil && ip.IsLoopback()
 }
 
 // parseFilters 解析 Web 页面/WS 共用的筛选参数。

@@ -185,7 +185,7 @@ func fetchWith(c *okx.Client, dcyUly string, p strategy.Params, ivh *IVHistory) 
 			}
 		}
 	} else {
-		dcyWarn := "双币赢不可用（需实盘 API Key；模拟盘无金融产品）→ [" + strings.Join(warns, "; ") + "]"
+		dcyWarn := "双币赢不可用 → [" + strings.Join(warns, "; ") + "]"
 		if snapshot.Warn != "" {
 			snapshot.Warn += "; " + dcyWarn
 		} else {

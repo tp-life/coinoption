@@ -131,17 +131,20 @@ func main() {
 			os.Exit(1)
 		}
 	case *smoke:
-		if err := runSmoke(*uly, *proxy, *apiKey, *secret, *passphrase, *demo); err != nil {
+		k, s, p := resolveCLICreds(*storeDir, *apiKey, *secret, *passphrase)
+		if err := runSmoke(*uly, *proxy, k, s, p, *demo); err != nil {
 			fmt.Fprintf(os.Stderr, "smoke failed: %v\n", err)
 			os.Exit(1)
 		}
 	case *dump:
-		if err := runDump(*uly, *proxy, *apiKey, *secret, *passphrase, *demo); err != nil {
+		k, s, p := resolveCLICreds(*storeDir, *apiKey, *secret, *passphrase)
+		if err := runDump(*uly, *proxy, k, s, p, *demo); err != nil {
 			fmt.Fprintf(os.Stderr, "dump failed: %v\n", err)
 			os.Exit(1)
 		}
 	case *optdebug:
-		if err := runOptDebug(*uly, *proxy, *apiKey, *secret, *passphrase, *demo); err != nil {
+		k, s, p := resolveCLICreds(*storeDir, *apiKey, *secret, *passphrase)
+		if err := runOptDebug(*uly, *proxy, k, s, p, *demo); err != nil {
 			fmt.Fprintf(os.Stderr, "optdebug failed: %v\n", err)
 			os.Exit(1)
 		}
@@ -202,6 +205,10 @@ func main() {
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "[warn] 读取 settings.json 失败，使用默认值: %v\n", err)
 			settings = store.DefaultSettings()
+		}
+		if settings.CredsError != "" {
+			fmt.Fprintf(os.Stderr, "[warn] %s\n", settings.CredsError)
+			fmt.Fprintln(os.Stderr, "       可在 Web 设置页重新填写 API 凭证，或恢复数据目录下的 credentials.key")
 		}
 		// 只读看板没有 executor 装配的 client，需要在这里按
 		// 「启动参数/环境变量 → settings.json」的优先级建一个（供私有 DCY 接口用）。
@@ -342,7 +349,10 @@ func main() {
 				fmt.Fprintln(os.Stderr, "[restore]", msg)
 			}
 		}
-		client := buildClient(*proxy, *apiKey, *secret, *passphrase, *demo)
+		// 行情 fetcher 复用 executor 的 client：这样 settings.json / Web 设置页
+		// 保存的 API 凭证也会用于 DCY 拉取。此前这里重新 buildClient 只用
+		// --key / 环境变量，导致设置页填了 Key 仍提示「需要 API Key」。
+		client := ex.Client()
 		fetcher := &market.Fetcher{C: client, UseWS: *wsEnabled}
 		if ex != nil {
 			fetcher.IVHist = market.NewIVHistory(filepath.Join(ex.Store().Dir(), "iv_samples.jsonl"))
@@ -582,7 +592,7 @@ func runDump(uly, proxy, apiKey, secret, passphrase string, demo bool) error {
 	for _, ot := range []string{"C", "P"} {
 		prods, err := c.GetDCDProducts(base, "USDT", ot)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "[warn] dcd products(%s): %v（需 API Key；期权侧仍会输出）\n", ot, err)
+			fmt.Fprintf(os.Stderr, "[warn] dcd products(%s): %v（检查 API Key/Passphrase/IP 白名单；期权侧仍会输出）\n", ot, err)
 			continue
 		}
 		dcds = append(dcds, prods...)

@@ -15,7 +15,7 @@ Go + TUI 开发中。文档：`DEVELOPMENT_PLAN.md`（计划）、`ARCHITECTURE.
 - **M4 v1 完成**：OKX WebSocket 实时行情 ✅ —— 现货 + 全部期权 `tickers` 订阅（每批 300 条），心跳、指数退避重连、断线自动降级 30s REST；`market.Live` 缓存每 500ms 重组一次，TUI 1s 重绘；Web 新增 `GET /ws` 每秒推送当前筛选快照，浏览器断线自动重连并回退 REST
 - **M4 扩展**：Web 看板双标签（对比决策 / 完整期权链）✅；Web 交易默认开启（`--read-only` 可关）+ 页面自动交易开关 ✅ —— 决策行内「卖出期权 / 申购 DCY」弹窗二次确认，复用 executor 风控/审计/模式路由，live 模式启动打印实盘警告；**Web 看板按「Approva」brutalist dashboard 重做三栏 UI**（侧栏 / 列表卡片 / 策略单据 + 动作栏），见下方「Web 看板视觉与交互」
 - **策略说明 / 最优目标价 UI**：Web 侧栏「策略说明」+ 决策页常驻提示条（`目标价怎么选 →`），TUI `?` 页；文本由 `strategy.BuildGuide` 统一生成，明确 **目标价 = OKX 挂出的 DCY 行权价**，策略只筛不造目标价，并按 `score` 选档而不是追最高 APR。Web 顶部另有一条 **「本轮最优目标价（DCY 决策价）」**，直接显示当前筛选下 score 最高的 `dcy_ok` 档（目标价 / 到期 / 风险 Δ / 波动率溢价 / score / 建议金额），没有合格档显示红色「空仓」和主要原因；详情卡用「为什么是它」方框列出可读指标。
-- **M5 完成**：Web 设置页 + 整站授权码 ✅ —— 新增**资金总额**（默认派生总敞口上限，单笔按 40% 派生）、**总敞口/单笔绝对上限**（可独立于资金总额设置，解决「策略小仓、账户已有大额在持」被风控全拒）、**差值比例**（自动交易最低差%）、**自动交易开关**（落盘 `settings.json`，重启沿用；live 启动仍强制关闭）、**API 凭证**（API Key / Secret / Passphrase 可在页面填写，保存后立即替换运行中客户端签名；启动参数/环境变量优先）与策略阈值热更新；**整站授权码**（`--web-code` / `COINOPTION_WEB_CODE`，未指定则首次随机生成并打印，settings.json 只存 SHA-256 摘要），未登录只能看到登录页，下单 / 自动开关 / 改设置全部要求登录，登录失败按 IP 限速 5 次/分钟，改码即注销所有会话
+- **M5 完成**：Web 设置页 + 整站授权码 ✅ —— 新增**资金总额**（默认派生总敞口上限，单笔按 40% 派生）、**总敞口/单笔绝对上限**（可独立于资金总额设置，解决「策略小仓、账户已有大额在持」被风控全拒）、**差值比例**（自动交易最低差%）、**自动交易开关**（落盘 `settings.json`，重启沿用；live 启动仍强制关闭）、**API 凭证**（API Key / Secret / Passphrase 可在页面填写，AES-256-GCM 加密落盘、载入自动解密、保存后立即替换运行中客户端签名；启动参数/环境变量优先）与策略阈值热更新；**整站授权码**（`--web-code` / `COINOPTION_WEB_CODE`，未指定则首次随机生成并打印，settings.json 只存 SHA-256 摘要），未登录只能看到登录页，下单 / 自动开关 / 改设置全部要求登录，登录失败按 IP 限速 5 次/分钟，改码即注销所有会话
 
 ### TUI 快捷键
 
@@ -39,6 +39,9 @@ Go + TUI 开发中。文档：`DEVELOPMENT_PLAN.md`（计划）、`ARCHITECTURE.
 | `b` | 弹窗选择结算本位：`全部本位` / `币本位（BTC-USD 链）` / `U本位（BTC-USD_UM 链）`，含当前组合行数 |
 | `f` | 弹窗选择排序：`默认顺序` / `价格 高→低/低→高` / `期权APR 高→低/低→高` / `差% 高→低/低→高`（决策表与期权链表共用，详见下方「排序」） |
 | `Esc` | 关闭弹窗；无弹窗时清除全部筛选（方向 + 本位 + 到期），恢复全量 |
+| `x` | 关闭下单结果面板（失败 / 结果未知 / 带风控提示；输入数量时按 `x` 仍是输入字符） |
+
+> **下单结果面板**：手动下单失败会在底部弹出粗边框面板，列出「订单 / 原因 / 建议」；「结果未知（可能已成交）」会提示先按 `p` 查看持仓、按 `l` 查看日志，确认前不要重复下单。自动单只有「结果未知」才弹面板，普通行情/额度失败仍写 `autoNote` 和失败记录，避免每分钟刷屏。数量校验错误直接显示在输入框下方，改数字后自动消失。
 
 > **手动下单可以跳过策略**：`o` / `d` 不再要求该行是策略建议（`buy_option` / `subscribe_dual` / `unaligned`）；只要期权有买盘、DCY 产品还在快照里，就能手动卖出 / 申购，界面会标 `手动·跳过策略`。仍受 `executor` 风控上限（单笔、总敞口、并发、日限）和 `--read-only` 约束；自动执行依旧只挑 `dcy_ok`。若 live 恢复的在持已超过总敞口，手动单同样会被拒——到设置页单独调高「总敞口上限」即可，资金总额不必跟着放大。
 >
@@ -129,16 +132,35 @@ Go + TUI 开发中。文档：`DEVELOPMENT_PLAN.md`（计划）、`ARCHITECTURE.
   - `autoTrade`：自动执行开关（默认 `false`；Web 设置页 / TUI Settings 页切换后落盘；live 启动强制关闭）
   - `webAuthCodeHash`：Web 授权码摘要（PBKDF2-SHA256，21 万次迭代 + 随机盐；兼容旧版 64 位 SHA-256 并在下次启动自动升级）；遗忘时用 `--web-code` 重置，或删除该字段后重启自动生成
   - v2 策略/风控（可在 settings.json 手调）：`cashAprPct`（现金机会成本，默认 4）、`minCapitalExcessPct`（资金超额目标，默认 4）、`stressShockPct` / `stressMaxLossPct`（压力情景，默认 30/10）、`allowNegativeEdge`（默认 false）、`minIvPercentilePct`（IV 分位门槛，0=关闭）、`maxAbsDelta`（默认 0.30）、`rvWindowDays`（默认 30）
-  - `apiKey` / `apiSecret` / `apiPassphrase`：OKX API 凭证（**明文**，文件权限 0600）；启动参数/环境变量存在时优先，否则三项齐全才生效；设置页只回显掩码 Key 与是否配置，**从不回传 Secret/Passphrase**
-  - 安全提示：`settings.json` 含 API Secret/Passphrase 明文，请勿提交到 Git、不要随日志/截图外发；建议目录保持 `~/.coinoption` 的 0700 权限
+  - `apiCredentials`：OKX API 凭证的**密文信封**（`v1.<keyId>.<base64>`，AES-256-GCM）；旧版的 `apiKey` / `apiSecret` / `apiPassphrase` 明文字段已废弃，读到后会自动加密迁移并删除明文。启动参数/环境变量存在时优先，否则解密后三项齐全才生效；设置页只回显掩码 Key 与是否配置，**从不回传 Secret/Passphrase**
+  - `credentials.key`（同目录，0600）：凭证加密主密钥（32 字节随机数，首次保存凭证时生成）；也可用环境变量 `COINOPTION_MASTER_KEY` 提供（base64 或 64 位 hex，优先级更高，此时不读/不写密钥文件）
+  - 安全提示：加密只保护「`settings.json` 单独泄露」的场景；**整个 `~/.coinoption` 目录（含 `credentials.key`）一起泄露时仍可解密**。建议开启全盘加密（macOS FileVault）、保持目录 0700，或把 `COINOPTION_MASTER_KEY` 存进系统钥匙串/密码管理器后注入环境变量，实现密钥与密文分离。密钥丢失时密文不会被自动删除，页面会提示重新填写或清除；重新填写会用可用密钥重新加密
   - `sideFilter` / `settleFilter`：TUI 的方向 / 本位筛选记忆
   - `sortBy`：TUI 排序记忆（如 `"price:desc"`）
-- **API 凭证来源**（优先级从高到低）：`--key/--secret/--passphrase` → 环境变量 `COINOPTION_API_KEY` / `COINOPTION_SECRET` / `COINOPTION_PASSPHRASE` → `settings.json` 的 `apiKey/apiSecret/apiPassphrase`（Web 设置页写入）。代理用 `--proxy` 或 `COINOPTION_PROXY`。
-- **数据文件**（同目录）：`sim_orders.jsonl`（纸面单）/ `orders.jsonl`（真实或 Demo 回执）/ `audit_log.jsonl`（审计）/ `auto_failures.jsonl`（自动失败记录，最近 10 条）/ `iv_samples.jsonl`（IV 分位采样，每小时一条）/ `settings.json` / `LOCK`（进程锁），可直接 `cat` 对账。
+- **API 凭证来源**（优先级从高到低）：`--key/--secret/--passphrase` → 环境变量 `COINOPTION_API_KEY` / `COINOPTION_SECRET` / `COINOPTION_PASSPHRASE` → `settings.json` 的 `apiCredentials` 密文（Web 设置页写入，读取时自动解密）。代理用 `--proxy` 或 `COINOPTION_PROXY`；解密主密钥用同目录 `credentials.key` 或 `COINOPTION_MASTER_KEY`。
+- **数据文件**（同目录）：`sim_orders.jsonl`（纸面单）/ `orders.jsonl`（真实或 Demo 回执）/ `audit_log.jsonl`（审计）/ `auto_failures.jsonl`（自动失败记录，最近 10 条）/ `iv_samples.jsonl`（IV 分位采样，每小时一条）/ `settings.json` / `credentials.key` / `LOCK`（进程锁），可直接 `cat` 对账。
 - **多进程**：TUI / Web（可交易）/ 下单类命令启动时对数据目录加 flock 独占锁；第二个进程会直接报错（提示持有者 PID），避免两份 GuardState 各自放行。确认要并存时用 `--no-lock`。只读看板（`--read-only`）与 `--positions` / `--guard` 不占锁，所以「TUI 盯盘 + 浏览器只读看板」可以并存。
 - **Web 端界面偏好**：标的 / 方向 / 排序存在浏览器 `localStorage`（键 `coinoption.prefs.v1`），不在上述文件里。
 - **手动 vs 自动**：手动下单（TUI `o` / Web 下单弹窗 / CLI `--order`）对单笔、总敞口、并发、日笔数、累计 Delta、压力情景**只提示不拦截**——越限项写进回执 `warnings` 和审计（「手动放行（仅提示）」），额度仍按真实提交累加。交易所级硬规则（最小申购、步长、申购截止、无买盘）仍会直接拒绝；自动交易继续严格按上限拒绝。
 - **交易开关**：默认启动即交易——`--web` + 默认 `sim-local` 为纸面单；自动交易默认关闭，可在 Web 设置页 / TUI Settings 页开启并落盘，live 模式启动强制暂停（页面当次确认才能开）。`--read-only` 关闭全部下单与自动交易，只看板。
+
+#### API 凭证加密（at-rest）
+
+- **保存**：`POST /api/settings` / TUI 写入时，三项凭证序列化后用 AES-256-GCM 加密（随机 12 字节 nonce，AAD 绑定密钥指纹），落盘为 `apiCredentials: "v1.<keyId>.<base64>"`；`apiKey` / `apiSecret` / `apiPassphrase` 明文字段不再写出。
+- **载入**：`store.LoadSettings` 自动解密，Web / TUI / CLI 共用；解密失败**不会**让资金、授权码等设置回落默认值，而是把原因放进 `CredsError`（`/api/settings` 的 `apiCredsError`），并保留原密文，等用户重填或显式清除。
+- **主密钥**：优先 `COINOPTION_MASTER_KEY`（base64 或 64 位 hex，32 字节），否则读数据目录 `credentials.key`（首次保存凭证时生成，0600）。用环境变量时不会生成/读取密钥文件，适合把密钥放进系统钥匙串或密码管理器。
+- **优先级**：`--key/--secret/--passphrase` → `COINOPTION_API_KEY/SECRET/PASSPHRASE` → `settings.json` 解密结果。环境变量/启动参数存在时，设置页禁用编辑，保存的密文留给下次启动。
+- **迁移**：旧版明文 `settings.json` 在首次载入时自动加密重写；只写了一半的残缺明文会被删除，绝不参与签名。
+- **备份/迁移**：只拷 `settings.json` 到另一台机器无法解密；需同时带上 `credentials.key`，或在新机器设置相同的 `COINOPTION_MASTER_KEY`。
+- **轮换密钥**：设置新的 `COINOPTION_MASTER_KEY` 后启动，页面会显示解密失败；重新填写三项即可用新密钥重新加密（或先清除旧密文）。没有明文时无法自动轮换，这是有意的。
+- **本机核对已保存凭证**：设置页「查看已保存凭证（本机）」会显示解密后的明文 API Key / Secret / Passphrase，用于核对「输入 → 加密 → 解密」是否一致。限制：仅 loopback、需 `confirm`、响应 `no-store`、60 秒自动隐藏；带 `X-Forwarded-For` / `Forwarded` 的反向代理请求直接拒绝。如果回显与输入完全一致但 OKX 仍报 `50105`，说明这把 Key 的 Passphrase 不是该值（需在 OKX 重新创建 Key）。
+- **TUI / CLI 也读 settings.json**：TUI 的行情 fetcher 复用 executor 的 client，`--dump` / `--smoke` / `--optdebug` 也会回落 settings.json 的凭证（此前 TUI 只认 `--key`/环境变量，会出现「Web 里填了 Key，TUI 仍提示需要 API Key」）。
+- **DCY 仍提示「需要 API Key」**：先看页面顶部黄色告警 / TUI 空状态里的真实错误码，常见原因：
+  - `50105`：Passphrase 不对。它是创建 API Key 时自己设置的口令，**不是** Web 授权码，也**不是** API Secret；去掉首尾空格后重填。
+  - `50110` / `50106`：出口 IP 不在白名单。走代理时白名单要填**代理出口 IP**（先 `--egress` 核对；IPv6 出口按 50106 处理）。
+  - `50113`：Key 没有「读取」权限（DCY 查询）或「交易」权限（下单）。
+  - `50111` / `50103`：Key 为空、格式不对或已失效，重新复制完整 Key。
+  - 改完凭证后页面最长 30s 刷新 DCY；仍不消失就按一次 `r` / 刷新。
 
 ### 实测结论（M3 新增）
 - **期权合约名义**：1 张 = `ctVal × ctMult`，BTC 币本位（BTC-USD）与 UM 链均为 **0.01 BTC（约 760 USDT）**、ETH 为 0.1 ETH。之前误把 `ctVal=1` 当名义，导致敞口/权利金/纸面结算放大 100 倍、默认 2000 USDT 拒掉所有期权单；已修正为由 `ctVal × ctMult` 计算，默认 2000 可卖 2 张 BTC 期权
@@ -231,10 +253,10 @@ Go + TUI 开发中。文档：`DEVELOPMENT_PLAN.md`（计划）、`ARCHITECTURE.
 - `GET /api/decisions?uly=BTC-USDT&exp=2026-11-06&side=P&settle=B` — 组合筛选（标的 + 方向 + 本位 + 到期）
 - `POST /api/auto` — 自动交易开关 `{"enabled": true|false}`（落盘 `settings.json`）；`GET /api/auto` 返回当前状态与最近一次说明
 - `GET /api/auto/failures` — 最近的自动失败记录 `{"limit":10,"count":N,"failures":[{ts,kind,ref,reason,detail,count}]}`（最新在前；`kind` = `option` / `dcd` / `market`；只读看板返回 403）
-- `GET /api/settings` — 读取用户设置与生效中的风控上限（含 `capitalUsdt / totalExposureUsdt / perOrderUsdt / minDiffPct / minOptionEdgePp / minAbsEdgePct / maxStrikeGapPct / minAbsYieldPct / minAprPct / autoTrade / autoAvailable / authEnabled / limits`，以及 API 凭证状态 `apiKeyMasked / apiKeyConfigured / apiSecretConfigured / apiPassphraseConfigured / apiKeySource / apiKeyOverride`；**不回传 Secret/Passphrase**）
+- `GET /api/settings` — 读取用户设置与生效中的风控上限（含 `capitalUsdt / totalExposureUsdt / perOrderUsdt / minDiffPct / minOptionEdgePp / minAbsEdgePct / maxStrikeGapPct / minAbsYieldPct / minAprPct / autoTrade / autoAvailable / authEnabled / limits`，以及 API 凭证状态 `apiKeyMasked / apiKeyConfigured / apiSecretConfigured / apiPassphraseConfigured / apiKeySource / apiKeyOverride / apiCredsError`；**不回传 Secret/Passphrase**。`apiCredsError` 非空表示 `settings.json` 里有密文但当前进程解不开——需重新填写凭证或显式清除）
 - `GET /api/guide` — 策略说明 JSON（`title / intro / sections[]`；`sections[].key=target` 是「目标价（行权价）怎么选」，阈值取当前 settings，Web 弹窗与 TUI `?` 页共用同一份文本）
 - `GET /api/positions` — 与 CLI `--positions` 同一份持仓文本（`mode / guard / lines / info`）：模式与风控快照、`[SIM]` 纸面单、平台 DCY 订单、期权空头；只读看板未接入执行器时返回 501
-- `POST /api/settings` — 合并保存设置（只覆盖请求里出现的字段），保存后立即热更新风控与决策参数；`newAuthCode` 可改授权码，返回 `relogin:true` 时需重新登录
+- `POST /api/settings` — 合并保存设置（只覆盖请求里出现的字段），保存后立即热更新风控与决策参数；`apiKey/apiSecret/apiPassphrase` 写入前用 AES-256-GCM 加密（落盘只留 `apiCredentials` 密文），`newAuthCode` 可改授权码，返回 `relogin:true` 时需重新登录
   ```bash
   curl -s -b /tmp/ck -H 'Content-Type: application/json' \
     -d '{"capitalUsdt":10000,"minDiffPct":2.5,"autoTrade":true}' \
@@ -264,7 +286,7 @@ curl -s -X POST http://127.0.0.1:8080/api/auto \
 ```
 
 - `--web` 默认装配 executor 并开启交易（sim-local 为纸面单）；`--read-only` 关闭全部下单与自动交易。**自动交易**：默认关闭，在设置页（或侧栏 AUTO TRADE）开启后落盘，重启沿用；live 模式启动强制暂停，需在页面当次确认。
-- **设置页**（左侧栏「设置」）：资金总额、总敞口上限、单笔上限（后两项 0 = 按资金总额派生）、差值比例、自动交易开关、三个策略阈值、API 凭证（Key / Secret / Passphrase，三项需同时填写，可一键清除）、修改授权码、生效中的风控上限。保存后资金总额立即派生总敞口 / 单笔上限（显式覆盖优先），阈值立即重算决策，API 凭证立即替换运行中客户端签名（DCY 下一次轮询最长 30s 生效），无需重启。启动参数/环境变量提供了凭证时，设置页只显示 `由启动参数/环境变量提供` 并禁用编辑。
+- **设置页**（左侧栏「设置」）：资金总额、总敞口上限、单笔上限（后两项 0 = 按资金总额派生）、差值比例、自动交易开关、三个策略阈值、API 凭证（Key / Secret / Passphrase，三项需同时填写，AES-256-GCM 加密落盘，可一键清除）、修改授权码、生效中的风控上限。保存后资金总额立即派生总敞口 / 单笔上限（显式覆盖优先），阈值立即重算决策，API 凭证立即替换运行中客户端签名（DCY 下一次轮询最长 30s 生效），无需重启。启动参数/环境变量提供了凭证时，设置页只显示 `由启动参数/环境变量提供` 并禁用编辑；密文无法解密时显示原因并允许重填或清除。
 - **自动失败记录**：侧栏 AUTO TRADE 下方的 `FAIL LOG › 失败 N` 打开最近 10 条记录（时间 / 类别 / 合约或产品 / 原因 / 当时的候选摘要，相同原因标 `×N`），数据来自 WS 推送的 `autoFailures`，弹窗开着时会实时刷新；也可 `curl /api/auto/failures` 或直接 `cat ~/.coinoption/auto_failures.jsonl`。TUI 的 Settings 页底部同样列出这 10 条。
 - 手动卖出：期权链里**任何有买盘**的合约都可卖（实值档仍已被榜单过滤）；决策页仍只对建议行动作。手动申购：DCY 产品**即使没有「申购」建议（不可对齐）也可手动申购**；自动执行则只挑**精确对齐的建议**（差% 最大、60s 冷却、成交前复核 APR、抵押品不一致跳过、差% 未达「差值比例」跳过、成功才写去重表）。
 - 复用 TUI 同一条执行链路：`live` 真实下单 / `sim-okx` 期权走 OKX Demo、DCY 纸面 / `sim-local` 全纸面；风控（总敞口、单笔、并行、日限）与审计仍由 `internal/executor` 强制校验，拒单原因原样回显。
@@ -313,6 +335,7 @@ ssh user@host 'chmod +x /opt/coinoption/coinoption && /opt/coinoption/coinoption
 | `--key` | `COINOPTION_API_KEY` | API Key（仅私有接口，双币赢接口实测需要） |
 | `--secret` | `COINOPTION_SECRET` | API Secret |
 | `--passphrase` | `COINOPTION_PASSPHRASE` | API Passphrase |
+| — | `COINOPTION_MASTER_KEY` | 凭证加密主密钥（32 字节 base64 / 64 位 hex）；优先于数据目录的 `credentials.key`，设置后不读/不写密钥文件 |
 | `--demo` | — | 公开行情/Demo 兼容标志（TUI 执行路径以 `--mode` 为准） |
 | `--optdebug` | — | 期权链诊断：到期日分布 × bid 覆盖 |
 | `--mode` | — | `live` / `sim-okx`（期权走 Demo，DCY 本地纸面）/ `sim-local`（默认，全本地） |
@@ -343,7 +366,7 @@ ssh user@host 'chmod +x /opt/coinoption/coinoption && /opt/coinoption/coinoption
 
 - 双币赢（sfp/dcd）接口：需要「读取」权限（产品/订单查询）；实盘申购需要「交易」权限
 - 期权卖单：需要「交易」权限（`tdMode=cross`）
-- **凭证配置位置**：Web 设置页「API 凭证」（保存后立即替换运行中客户端签名）或 `settings.json`；`--key/--secret/--passphrase` 与环境变量优先级最高。填写后可用 `--dump` / 页面 DCY 产品数验证是否鉴权成功。
+- **凭证配置位置**：Web 设置页「API 凭证」（保存时加密落盘，保存后立即替换运行中客户端签名）或 `settings.json` 的 `apiCredentials` 密文；`--key/--secret/--passphrase` 与环境变量优先级最高。填写后可用 `--dump` / 页面 DCY 产品数验证是否鉴权成功。
 - **IP 白名单**：私有接口会校验来源 IP（实测出口 `198.176.52.187` 未在 Key 白名单 → `50110`）；需在 OKX 后台加入当前出口 IP，或改用不绑定 IP 的 Key
 - **代理出口是 IPv6 时**：OKX 报文里的 IP 是「它看到的出口」，不是代理配置本身。若白名单只填了 IPv4，而出口为 IPv6（`2408:...`），必然 50106/50110。先跑 `./bin/coinoption --proxy <...> --egress` 看真实出口，再二选一：把该 IPv6 加入白名单，或在代理侧强制 IPv4 出口（Clash `ipv6: false` / 换 IPv4-only 节点）。配置非法的代理（如漏写 `http://`）现在会启动即报错，不会静默直连
 

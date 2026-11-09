@@ -141,6 +141,23 @@ type orderDraft struct {
 	amt     float64
 }
 
+// orderFeedback 一次下单结果的醒目展示（失败/结果未知/带风控提示的成功）。
+// 底部 flash 只有一行、容易被当成普通状态；这里把订单、原因、下一步建议
+// 放进带边框的面板，按 x 关闭。
+type orderFeedback struct {
+	at        time.Time
+	mode      string   // live / sim-okx / sim-local / read-only
+	kind      string   // option | dcd
+	label     string   // 提交摘要（卖了什么/多少）
+	err       string   // 失败原因；空 = 成功
+	detail    string   // 成功回执
+	warnings  []string // 成功但越限/降级等提示
+	hint      string   // 下一步建议（空 = 按错误内容推断）
+	auto      bool     // 自动执行单
+	ambiguous bool     // 写请求结果未知，不能自动重试
+	flash     string   // 对应的底部 flash 文本，避免同一错误显示两遍
+}
+
 // App 主 Model。
 type App struct {
 	fetcher Fetcher
@@ -165,7 +182,9 @@ type App struct {
 	draft      *orderDraft
 	flash      string
 	flashIsErr bool
-	guard      executor.GuardState
+	// orderFeedback 下单结果面板（x 关闭）；比底部 flash 更醒目。
+	orderFeedback *orderFeedback
+	guard         executor.GuardState
 
 	// 到期时间输入（RFC3339 / 日期）+ 按日过滤
 	expInput  textinput.Model
@@ -363,14 +382,27 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case orderResultMsg:
 		if msg.err != nil {
-			mode := "read-only"
-			if a.exec != nil {
-				mode = string(a.exec.Mode())
-			}
+			mode := a.modeLabel()
+			ambiguous := okx.IsAmbiguous(msg.err)
 			a.flash = "✗ [" + mode + "] " + msg.err.Error()
 			a.flashIsErr = true
+			// 手动下单失败：弹出醒目面板（底部一行 flash 很容易被忽略）。
+			// 自动单只在「结果未知」时弹（可能已成交，必须人工对账）；
+			// 普通的行情变动/额度不足留给 autoNote + 失败记录，避免每分钟刷屏。
+			if !msg.auto || ambiguous {
+				a.orderFeedback = &orderFeedback{
+					at:        time.Now(),
+					mode:      mode,
+					kind:      msg.kind,
+					label:     msg.label,
+					err:       msg.err.Error(),
+					auto:      msg.auto,
+					ambiguous: ambiguous,
+					flash:     a.flash,
+				}
+			}
 			// 明确失败（未成交）才释放预占，允许冷却后重试；结果未知保持占坑。
-			if msg.key != "" && !okx.IsAmbiguous(msg.err) {
+			if msg.key != "" && !ambiguous {
 				delete(a.autoDone, msg.key)
 			}
 			// 自动策略提交失败：记录原因（手动单失败只 flash，不进失败记录）。
@@ -385,6 +417,23 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.flash += "｜提示：" + strings.Join(msg.out.Warnings, "；")
 			}
 			a.flashIsErr = false
+			// 手动单成功：清掉旧错误；有风控提示时保留一个黄色面板，
+			// 否则「只提示不拦截」的越限信息只闪一行就没了。
+			if !msg.auto {
+				if len(msg.out.Warnings) > 0 {
+					a.orderFeedback = &orderFeedback{
+						at:       time.Now(),
+						mode:     a.modeLabel(),
+						kind:     msg.kind,
+						label:    msg.label,
+						detail:   msg.out.Detail,
+						warnings: append([]string(nil), msg.out.Warnings...),
+						flash:    a.flash,
+					}
+				} else {
+					a.orderFeedback = nil
+				}
+			}
 			if msg.auto {
 				a.autoCount++
 			}
@@ -479,6 +528,10 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			var cmd tea.Cmd
 			a.input, cmd = a.input.Update(msg)
+			// 开始修改数量就清掉上一次校验错误，避免旧提示一直挂在输入框下。
+			if a.flashIsErr {
+				a.flash, a.flashIsErr = "", false
+			}
 			return a, cmd
 		}
 		// 2) 二次确认层
@@ -489,6 +542,7 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.draft = nil
 				a.flash = "提交中…"
 				a.flashIsErr = false
+				a.orderFeedback = nil
 				return a, submitDraftCmd(a, d)
 			case "n", "N", "esc":
 				a.draft = nil
@@ -512,6 +566,14 @@ func (a App) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				a.liveConfirmAuto = false
 				a.flash = "已取消（自动执行保持关闭）"
 				a.flashIsErr = false
+			}
+			return a, nil
+		}
+		// 3.5) 下单结果面板：在任意页面都能按 x 关闭（输入层除外，x 是数字输入）。
+		if a.orderFeedback != nil && msg.String() == "x" {
+			a.orderFeedback = nil
+			if a.flashIsErr {
+				a.flash, a.flashIsErr = "", false
 			}
 			return a, nil
 		}
@@ -720,6 +782,10 @@ func (a App) View() string {
 	if a.inputMode || a.draft != nil {
 		out += "\n" + a.orderPanel()
 	}
+	// 下单结果面板放在最后，保证终端高度不足时它仍然可见。
+	if a.orderFeedback != nil {
+		out += "\n" + a.orderFeedbackView()
+	}
 	return out
 }
 
@@ -733,9 +799,29 @@ func (a App) emptyHint() string {
 		return hintStyle.Render("  本轮无期权链数据（行情未返回）：r 重试；1 回决策页")
 	}
 	if a.snap != nil && !a.snap.DCYAvailable {
-		return hintStyle.Render("  本轮无 DCY 产品（需实盘 API Key）——按 2 查看期权链；r 重试")
+		msg := "本轮无 DCY 产品（未配置实盘 API Key）"
+		if w := dcyWarnText(a.snap.Warn); w != "" {
+			msg = "DCY 不可用：" + w
+		} else if a.settings.APIKey != "" {
+			msg = "本轮无 DCY 产品（API Key 已配置；检查 Passphrase / 权限 / IP 白名单）"
+		}
+		lines := wrapText("  ", msg+" —— 按 2 查看期权链；r 重试", a.width)
+		return warnStyle.Render(strings.Join(lines, "\n"))
 	}
 	return hintStyle.Render("  本轮无对齐决策：可调整阈值（5 设置）或 r 刷新；按 2 看完整期权链")
+}
+
+// dcyWarnText 从快照的复合 Warn 里抽出 DCY 相关的一条，去掉泛化前缀，
+// 让「需 API Key」变成真正的 50105/50110/50113 等原因。
+func dcyWarnText(warn string) string {
+	for _, part := range strings.Split(warn, "; ") {
+		if strings.Contains(part, "双币赢") || strings.Contains(part, "DCY") {
+			part = strings.TrimPrefix(part, "双币赢不可用（需实盘 API Key；模拟盘无金融产品）→ ")
+			part = strings.TrimPrefix(part, "双币赢不可用 → ")
+			return strings.TrimSpace(part)
+		}
+	}
+	return ""
 }
 
 // filterSummary 当前组合摘要：标的 [· 方向] [· 本位] [· 到期]，未筛选时显示「全部」。
@@ -889,6 +975,8 @@ func (a App) headerLine() string {
 	}
 	if s.DCYAvailable {
 		parts = append(parts, fmt.Sprintf("DCY 产品 %d", s.DcdCount))
+	} else if s.Warn != "" {
+		parts = append(parts, warnStyle.Render("DCY 不可用 ⚠"))
 	} else {
 		parts = append(parts, warnStyle.Render("DCY 未接入 ⚠"))
 	}
@@ -913,7 +1001,8 @@ func (a App) headerLine() string {
 			g.ExposureUSDT, g.Limits.TotalExposureUSDT, g.OpenCount, g.Limits.MaxConcurrent))
 	}
 	line := infoStyle.Render(" " + strings.Join(parts, "  ·  "))
-	if a.flash != "" {
+	// 下单结果已由底部的醒目面板/输入框内联提示展示，footer 不再重复同一段文本。
+	if a.flash != "" && !a.inputMode && (a.orderFeedback == nil || a.flash != a.orderFeedback.flash) {
 		if a.flashIsErr {
 			line += "\n " + errStyle.Render(a.flash)
 		} else {
@@ -921,10 +1010,15 @@ func (a App) headerLine() string {
 		}
 	}
 	if s.Warn != "" {
-		line += "\n" + warnStyle.Render(" ⚠ "+s.Warn)
+		// 告警常常包含 50105/50110 的完整报文，折行显示，避免被终端右侧截掉。
+		for _, l := range wrapText(" ⚠ ", s.Warn, a.width) {
+			line += "\n" + warnStyle.Render(l)
+		}
 	}
 	if a.errMsg != "" {
-		line += "\n" + errStyle.Render(" ✗ 刷新失败（显示上次数据，r 重试）: "+a.errMsg)
+		for _, l := range wrapText(" ✗ ", "刷新失败（显示上次数据，r 重试）: "+a.errMsg, a.width) {
+			line += "\n" + errStyle.Render(l)
+		}
 	}
 	return line
 }
@@ -988,8 +1082,10 @@ func (a App) settingsView() string {
 	}
 	reqAPR, planDeploy := strategy.RequiredPrincipalAPR(a.params)
 	apiTxt := "未在 settings.json 配置（可用 --key / 环境变量，或 Web 设置页填写）"
-	if a.settings.APIKey != "" {
-		apiTxt = "已配置（settings.json；Web 设置页可改，启动参数/环境变量优先）"
+	if a.settings.CredsError != "" {
+		apiTxt = "⚠ " + a.settings.CredsError + "（可到 Web 设置页重填或清除）"
+	} else if a.settings.APIKey != "" {
+		apiTxt = "已加密配置（settings.json；Web 设置页可改，启动参数/环境变量优先）"
 	}
 	lines := []string{
 		fmt.Sprintf("模式 %s  ·  标的 %s  ·  参数文件 settings.json", a.exec.Mode(), a.uly),
@@ -1607,9 +1703,15 @@ func wrapText(prefix, text string, width int) []string {
 // orderPanel 数量输入 / 二次确认面板。
 func (a App) orderPanel() string {
 	if a.inputMode {
-		return primaryStyle.Render("┌ 数量输入 ") + "\n" +
-			a.input.View() + "\n" +
-			hintStyle.Render("Enter 下一步 · Esc 取消") + "  " + a.inputHint()
+		out := primaryStyle.Render("┌ 数量输入 ") + "\n" + a.input.View()
+		// 数量校验失败直接显示在输入框下方，而不是甩到底部 flash。
+		if a.flashIsErr && a.flash != "" {
+			for _, line := range wrapText(" ✗ ", strings.TrimPrefix(a.flash, "✗ "), a.width) {
+				out += "\n" + errStyle.Render(line)
+			}
+		}
+		out += "\n" + hintStyle.Render("Enter 下一步 · Esc 取消") + "  " + a.inputHint()
+		return out
 	}
 	d := a.draft
 	if d == nil {
@@ -1637,6 +1739,103 @@ func (a App) orderPanel() string {
 	return strings.Join(lines, "\n")
 }
 
+// orderFeedbackView 下单结果面板：失败/结果未知/带提示的成功。
+// 使用粗边框 + 红色（失败）或黄色（有提示），并按终端宽度折行；
+// 内容包含「订单、原因、下一步建议」，比底部单行 flash 更容易看到。
+func (a App) orderFeedbackView() string {
+	f := a.orderFeedback
+	if f == nil {
+		return ""
+	}
+	width := a.width
+	if width <= 0 {
+		width = 100
+	}
+	if width > 120 {
+		width = 120
+	}
+	if width < 48 {
+		width = 48
+	}
+	inner := width - 6 // 边框 2 + 左右 padding 2 + 余量
+
+	color := lipgloss.Color("196")
+	title := "✗ 下单失败"
+	switch {
+	case f.err == "":
+		color = lipgloss.Color("214")
+		title = "✓ 已提交 · 有提示"
+	case f.ambiguous:
+		title = "⚠ 下单结果未知"
+	}
+	title += " · " + f.mode + " · " + f.at.Local().Format("15:04:05")
+	if f.auto {
+		title += " · 自动"
+	} else {
+		title += " · 手动"
+	}
+
+	lines := []string{lipgloss.NewStyle().Bold(true).Foreground(color).Render(title)}
+	if f.label != "" {
+		lines = append(lines, wrapText("订单：", f.label, inner)...)
+	}
+	if f.err != "" {
+		lines = append(lines, wrapText("原因：", f.err, inner)...)
+		hint := f.hint
+		if hint == "" {
+			hint = orderErrHint(f.err, f.ambiguous)
+		}
+		if hint != "" {
+			for _, line := range wrapText("建议：", hint, inner) {
+				lines = append(lines, warnStyle.Render(line))
+			}
+		}
+	} else {
+		if f.detail != "" {
+			lines = append(lines, wrapText("回执：", f.detail, inner)...)
+		}
+		for _, w := range f.warnings {
+			lines = append(lines, wrapText("提示：", w, inner)...)
+		}
+	}
+	lines = append(lines, hintStyle.Render("x 关闭 · 决策页可按 p 持仓 / l 日志"))
+
+	return lipgloss.NewStyle().
+		Border(lipgloss.ThickBorder()).
+		BorderForeground(color).
+		Padding(0, 1).
+		Width(inner).
+		Render(strings.Join(lines, "\n"))
+}
+
+// orderErrHint 根据错误内容给出下一步动作（不猜具体交易所错误码，
+// 只覆盖最常见的手动下单失败场景）。
+func orderErrHint(msg string, ambiguous bool) string {
+	switch {
+	case ambiguous:
+		return "结果未知：订单可能已提交。先按 p 查看持仓、按 l 查看日志；确认前不要重复下单。"
+	case strings.Contains(msg, "只读"), strings.Contains(msg, "未接入"):
+		return "当前没有执行器（--read-only）；去掉该参数重启后再下单。"
+	case strings.Contains(msg, "买盘"), strings.Contains(msg, "盘口"),
+		strings.Contains(msg, "行情"), strings.Contains(msg, "报价"):
+		return "盘口/行情可能已变化：按 r 刷新，确认买价与数量后重试。"
+	case strings.Contains(msg, "最小申购"), strings.Contains(msg, "最大申购"),
+		strings.Contains(msg, "步长"), strings.Contains(msg, "数量"), strings.Contains(msg, "张数"):
+		return "数量不在产品允许范围：按输入框提示调整后再提交。"
+	case strings.Contains(msg, "风控"), strings.Contains(msg, "上限"),
+		strings.Contains(msg, "超过"), strings.Contains(msg, "并发"), strings.Contains(msg, "日限"),
+		strings.Contains(msg, "敞口"):
+		return "超出风控限制：按 5 调整资金总额/风控上限，或减小本单数量。"
+	case strings.Contains(msg, "API"), strings.Contains(msg, "签名"),
+		strings.Contains(msg, "白名单"), strings.Contains(msg, "权限"), strings.Contains(msg, "Key"):
+		return "检查 API Key/Secret/Passphrase、IP 白名单和权限；可在 Web 设置页核对凭证状态。"
+	case strings.Contains(msg, "余额"), strings.Contains(msg, "资金"), strings.Contains(msg, "不足"):
+		return "账户可用余额/保证金不足：先核对 OKX 账户，或减小本单规模。"
+	default:
+		return "按 r 刷新后重试；持续失败请按 l 查看日志，并核对 API 凭证与网络。"
+	}
+}
+
 func (a App) estimateExposure(d *orderDraft) float64 {
 	if a.snap == nil {
 		return 0
@@ -1654,6 +1853,31 @@ func (a App) estimateExposure(d *orderDraft) float64 {
 		return d.amt
 	}
 	return d.amt * a.snap.SpotPrice // 投资币种为币时按现价粗估
+}
+
+// modeLabel 当前运行模式（只读时用于错误面板标题）。
+func (a App) modeLabel() string {
+	if a.exec == nil {
+		return "read-only"
+	}
+	return string(a.exec.Mode())
+}
+
+// rejectOrder 下单前的本地校验失败：既要保留 flash（兼容旧逻辑/测试），
+// 也要弹出醒目面板，告诉用户为什么没提交、下一步按什么。
+func (a App) rejectOrder(kind, label, msg, hint string) App {
+	a.flash = "✗ " + msg
+	a.flashIsErr = true
+	a.orderFeedback = &orderFeedback{
+		at:    time.Now(),
+		mode:  a.modeLabel(),
+		kind:  kind,
+		label: label,
+		err:   msg,
+		hint:  hint,
+		flash: a.flash,
+	}
+	return a
 }
 
 // ─── 下单动作 ───
@@ -1730,13 +1954,17 @@ func (a App) restoreCursor(key string) App {
 }
 
 func (a App) startOption() (tea.Model, tea.Cmd) {
+	a.flash, a.flashIsErr = "", false
+	a.orderFeedback = nil
 	if a.exec == nil {
-		a.flash, a.flashIsErr = "未接入执行器（只读模式）", true
+		a = a.rejectOrder("option", "", "未接入执行器（只读模式）",
+			"当前是只读模式（--read-only）；去掉该参数重启后再下单。")
 		return a, nil
 	}
 	ref, ok := a.currentRef()
 	if !ok {
-		a.flash, a.flashIsErr = "请先选中一行决策 / 期权", true
+		a = a.rejectOrder("option", "", "请先选中一行决策 / 期权",
+			"用 j/k 选中一行后再按 o。")
 		return a, nil
 	}
 	var (
@@ -1751,7 +1979,9 @@ func (a App) startOption() (tea.Model, tea.Cmd) {
 	case rowDecision:
 		d := a.snap.Decisions[ref.idx]
 		if !d.Row.OptMatched || d.Row.OptInstID == "" || d.Row.OptBidPx == "" {
-			a.flash, a.flashIsErr = "该行没有可卖出的期权买盘（先对齐同价同到期合约）", true
+			a = a.rejectOrder("option", d.Row.ProductID,
+				"该行没有可卖出的期权买盘（先对齐同价同到期合约）",
+				"按 2 查看完整期权链，等有买盘再卖；或按 r 刷新。")
 			return a, nil
 		}
 		tag := ""
@@ -1767,7 +1997,9 @@ func (a App) startOption() (tea.Model, tea.Cmd) {
 	case rowOption:
 		or := a.snap.OptionRows[ref.idx]
 		if or.BidPx == "" {
-			a.flash, a.flashIsErr = "该期权档没有买盘，无法卖出", true
+			a = a.rejectOrder("option", or.InstID,
+				"该期权档没有买盘，无法卖出",
+				"等该档出现买盘后再试；按 r 刷新行情，或按 2 换一档有买盘的合约。")
 			return a, nil
 		}
 		instID, ctVal = or.InstID, or.CtVal
@@ -1779,7 +2011,8 @@ func (a App) startOption() (tea.Model, tea.Cmd) {
 		label = fmt.Sprintf("卖出 %s %s（行权 %.0f，%s 到期）（手动·跳过策略）",
 			strategy.OptTypeName(or.OptType), or.InstID, or.Strike, strategy.InstExpiryDay(or.InstID))
 	default:
-		a.flash, a.flashIsErr = "请先选中一行决策 / 期权", true
+		a = a.rejectOrder("option", "", "请先选中一行决策 / 期权",
+			"用 j/k 选中一行后再按 o。")
 		return a, nil
 	}
 	a.draft = &orderDraft{
@@ -1798,13 +2031,17 @@ func (a App) startOption() (tea.Model, tea.Cmd) {
 }
 
 func (a App) startDCD() (tea.Model, tea.Cmd) {
+	a.flash, a.flashIsErr = "", false
+	a.orderFeedback = nil
 	if a.exec == nil {
-		a.flash, a.flashIsErr = "未接入执行器（只读模式）", true
+		a = a.rejectOrder("dcd", "", "未接入执行器（只读模式）",
+			"当前是只读模式（--read-only）；去掉该参数重启后再下单。")
 		return a, nil
 	}
 	ref, ok := a.currentRef()
 	if !ok || ref.kind != rowDecision {
-		a.flash, a.flashIsErr = "请选中一条 DCY↔期权 决策行", true
+		a = a.rejectOrder("dcd", "", "请选中一条 DCY↔期权 决策行",
+			"按 1 回到决策页，用 j/k 选中「申购 DCY」行后再按 d。")
 		return a, nil
 	}
 	d := a.snap.Decisions[ref.idx]
@@ -1812,7 +2049,8 @@ func (a App) startDCD() (tea.Model, tea.Cmd) {
 	// subscribe_dual；执行器风控上限仍然生效。
 	prod, ok := a.snap.Products[d.Row.ProductID]
 	if !ok {
-		a.flash, a.flashIsErr = "产品快照缺失，请刷新（r）", true
+		a = a.rejectOrder("dcd", d.Row.ProductID, "产品快照缺失，请刷新（r）",
+			"按 r 刷新 DCY 产品列表后重试；可能产品已下架或接口暂时不可用。")
 		return a, nil
 	}
 	// 只有策略建议是 DCY 申购时才沿用 suggestedAmt；期权建议的金额不是 DCY

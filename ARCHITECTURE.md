@@ -143,7 +143,7 @@ type Cache interface {
 
 | 规划 | 实际 | 说明 |
 | --- | --- | --- |
-| store SQLite + `audit.go` | `store/store.go`（JSONL） | `sim_orders` / `orders` / `audit_log` 追加写；`settings.json` 单对象覆盖写 |
+| store SQLite + `audit.go` | `store/store.go`（JSONL） | `sim_orders` / `orders` / `audit_log` 追加写；`settings.json` 单对象覆盖写；API 凭证 AES-256-GCM 加密（`store/credentials.go`），主密钥在 `credentials.key` 或 `COINOPTION_MASTER_KEY` |
 | `config/` + hot reload | 命令行参数 + `settings.json` | 阈值/自动执行开关热更新；运行模式启动时固定（executor 装配后不热切） |
 | `ui/*.go` 多文件 | `ui/app.go` + `theme.go` | 页 1/2 合并为决策表；持仓/下单/Settings/日志已具备，单文件 Model |
 | `market` WS collector | `market/live.go`（WS 实时缓存）+ `market/collector.go`（REST 单次/降级） | `okx/ws.go` 订阅 spot + 全期权 `tickers`；REST 慢数据（DCY/instruments）与断线兜底保留 |

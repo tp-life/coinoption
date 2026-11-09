@@ -418,12 +418,18 @@ type Settings struct {
 	// WebAuthCodeHash Web 授权码摘要（PBKDF2-SHA256；兼容旧版 SHA-256 十六进制）。
 	// 空 = 未启用 Web 授权；遗忘时用 --web-code 重置，或删除 settings.json 重新生成。
 	WebAuthCodeHash string `json:"webAuthCodeHash,omitempty"`
-	// API 凭证（Web 设置页维护，落盘 settings.json 0600）。
+	// API 凭证（Web 设置页维护）。运行时明文只存在于内存（json:"-"），
+	// 落盘时统一封装为 APICredentials（AES-256-GCM 密文，见 credentials.go）。
 	// 启动参数/环境变量优先；三项必须齐全才会被使用，设置页只回显掩码 Key
 	// 与「是否配置」，绝不会把 Secret/Passphrase 回传给浏览器。
-	APIKey        string `json:"apiKey,omitempty"`
-	APISecret     string `json:"apiSecret,omitempty"`
-	APIPassphrase string `json:"apiPassphrase,omitempty"`
+	APIKey        string `json:"-"`
+	APISecret     string `json:"-"`
+	APIPassphrase string `json:"-"`
+	// APICredentials 是 API 凭证的密文信封（v1.<keyId>.<base64>），仅用于落盘。
+	APICredentials string `json:"apiCredentials,omitempty"`
+	// CredsError 是运行时诊断（json:"-"）：密文无法解密时说明原因，绝不落盘。
+	// 保存其他设置时必须保留 APICredentials，避免把无法解密的密文误删。
+	CredsError string `json:"-"`
 	// 界面筛选记忆（TUI 退出后重启恢复）：方向 "" | "C" | "P"；
 	// 结算本位 "" | "B"（币本位）| "U"（U本位）。
 	// 只影响展示筛选，不影响策略/下单。
@@ -560,7 +566,19 @@ func (s Settings) ApplyTo(p *strategy.Params) {
 	p.MinIVPercentile = s.MinIVPercentilePct
 }
 
+// settingsFile 是 settings.json 的磁盘形态：Settings 的 API 字段是 json:"-"，
+// 旧版本写下的明文 apiKey/apiSecret/apiPassphrase 通过下面三个兼容字段读入，
+// 迁移后立即覆盖写回（只保留密文）。
+type settingsFile struct {
+	Settings
+	LegacyAPIKey        string `json:"apiKey,omitempty"`
+	LegacyAPISecret     string `json:"apiSecret,omitempty"`
+	LegacyAPIPassphrase string `json:"apiPassphrase,omitempty"`
+}
+
 // LoadSettings 读取配置；文件不存在或字段缺失时回落到默认值（不报错）。
+// API 凭证密文在读取时自动解密；解密失败不阻断整体加载，只在 CredsError
+// 里说明原因（否则一次密钥丢失会连资金/授权码等设置一起回落默认值）。
 func (s *Store) LoadSettings() (Settings, error) {
 	out := DefaultSettings()
 	b, err := os.ReadFile(s.path("settings.json"))
@@ -570,8 +588,26 @@ func (s *Store) LoadSettings() (Settings, error) {
 		}
 		return out, err
 	}
-	if err := json.Unmarshal(b, &out); err != nil {
+	raw := settingsFile{Settings: out}
+	if err := json.Unmarshal(b, &raw); err != nil {
 		return DefaultSettings(), fmt.Errorf("parse settings.json: %w", err)
+	}
+	out = raw.Settings
+	legacyPresent := raw.LegacyAPIKey != "" || raw.LegacyAPISecret != "" || raw.LegacyAPIPassphrase != ""
+	// 密文优先；只有完全没有密文时才使用旧版明文，避免手改文件混入旧值。
+	if out.APICredentials != "" {
+		key, secret, passphrase, derr := s.openCredentials(out.APICredentials)
+		if derr != nil {
+			out.APIKey, out.APISecret, out.APIPassphrase = "", "", ""
+			out.CredsError = "API 凭证无法解密: " + derr.Error()
+		} else {
+			out.APIKey, out.APISecret, out.APIPassphrase = key, secret, passphrase
+		}
+	} else if legacyPresent {
+		out.APIKey, out.APISecret, out.APIPassphrase =
+			strings.TrimSpace(raw.LegacyAPIKey),
+			strings.TrimSpace(raw.LegacyAPISecret),
+			strings.TrimSpace(raw.LegacyAPIPassphrase)
 	}
 	// 防御非法值（手改文件导致下单参数失效）。
 	if out.MinOptionEdgePP <= 0 {
@@ -715,6 +751,14 @@ func (s *Store) LoadSettings() (Settings, error) {
 	default:
 		out.SortBy = ""
 	}
+	// 旧版明文凭证：读入后立即覆盖写回（加密 + 删除明文）。写失败不阻断
+	// 本次使用，只在 CredsError 里提示——否则一次只读文件系统会让所有设置
+	// 回落默认值。密文无法解密时 SaveSettings 会保留原密文，不会误删。
+	if legacyPresent {
+		if err := s.SaveSettings(out); err != nil && out.CredsError == "" {
+			out.CredsError = "旧版明文凭证加密保存失败: " + err.Error()
+		}
+	}
 	return out, nil
 }
 
@@ -737,9 +781,38 @@ func validAuthHash(spec string) bool {
 }
 
 // SaveSettings 覆盖写配置（临时文件 + rename，避免半截文件）。
+// API 凭证只以 AES-256-GCM 密文落盘（apiCredentials）；Secret/Passphrase
+// 不会以明文形式进入 settings.json 或临时文件。
 func (s *Store) SaveSettings(v Settings) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	v.APIKey = strings.TrimSpace(v.APIKey)
+	v.APISecret = strings.TrimSpace(v.APISecret)
+	v.APIPassphrase = strings.TrimSpace(v.APIPassphrase)
+	switch {
+	case v.APIKey != "" && v.APISecret != "" && v.APIPassphrase != "":
+		key, err := s.ensureCredentialsKey()
+		if err != nil {
+			return fmt.Errorf("准备凭证加密密钥: %w", err)
+		}
+		sealed, err := sealCredentials(key, v.APIKey, v.APISecret, v.APIPassphrase)
+		if err != nil {
+			return fmt.Errorf("加密 API 凭证: %w", err)
+		}
+		v.APICredentials = sealed
+		v.CredsError = ""
+	case v.APIKey != "" || v.APISecret != "" || v.APIPassphrase != "":
+		// 残缺三项一律丢弃，绝不把半套密钥写进文件。
+		v.APIKey, v.APISecret, v.APIPassphrase = "", "", ""
+		v.APICredentials = ""
+		v.CredsError = ""
+	default:
+		// 三项为空：默认视为显式清除。但若本次加载时密文解密失败，
+		// 保存其他设置不能顺手毁掉原密文（密钥可能只是暂时没挂上）。
+		if v.CredsError == "" {
+			v.APICredentials = ""
+		}
+	}
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err

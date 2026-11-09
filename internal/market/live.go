@@ -450,7 +450,7 @@ func (l *Live) applyDCDLocked(res map[string]dcdResult) {
 	case len(l.dcds) > 0:
 		l.dcyWarn = "DCY 部分刷新失败，沿用上次数据 → [" + strings.Join(failDirs, "; ") + "]"
 	default:
-		l.dcyWarn = "双币赢不可用（需实盘 API Key；模拟盘无金融产品）→ [" + strings.Join(failDirs, "; ") + "]"
+		l.dcyWarn = "双币赢不可用 → [" + strings.Join(failDirs, "; ") + "]"
 	}
 }
 

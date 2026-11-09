@@ -7,6 +7,7 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 
 	"github.com/tp/coinoption/internal/executor"
 	"github.com/tp/coinoption/internal/market"
@@ -1199,5 +1200,162 @@ func TestToStrikeCell(t *testing.T) {
 		if got := toStrikeCell(c.typ, c.strike, c.spot); got != c.want {
 			t.Fatalf("%s: got %q want %q", c.name, got, c.want)
 		}
+	}
+}
+
+// 下单失败必须用醒目面板显示「订单 / 原因 / 建议」，而不是只甩到底部一行。
+func TestTUIOrderFailurePanel(t *testing.T) {
+	app, _ := bootApp(t)
+	m, _ := app.Update(tea.WindowSizeMsg{Width: 80, Height: 40})
+	app = m.(App)
+	m, _ = app.Update(orderResultMsg{
+		kind: "option", key: "opt|BTC-USD-261106-80000-C", auto: false,
+		label: "卖出 CALL BTC-USD-261106-80000-C 1 张",
+		err:   errors.New("okx: 51008 账户余额不足"),
+	})
+	app = m.(App)
+	if app.orderFeedback == nil {
+		t.Fatal("手动下单失败应弹出结果面板")
+	}
+	view := app.View()
+	for _, want := range []string{"下单失败", "卖出 CALL BTC-USD-261106-80000-C", "账户余额不足", "建议：", "x 关闭"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("错误面板缺少 %q:\n%s", want, view)
+		}
+	}
+	// 面板按 80 列渲染，不能把表格/边框撑破。
+	panel := app.orderFeedbackView()
+	for _, line := range strings.Split(panel, "\n") {
+		if w := lipgloss.Width(line); w > 80 {
+			t.Fatalf("面板行宽 %d > 80: %q", w, line)
+		}
+	}
+	// 切到 Settings 页后面板仍在，且 x 仍可关闭（提示里的「按 5 调上限」场景）。
+	m, _ = app.Update(key('5'))
+	app = m.(App)
+	if app.orderFeedback == nil {
+		t.Fatal("切页后面板应保留")
+	}
+	m, _ = app.Update(key('x'))
+	app = m.(App)
+	if app.orderFeedback != nil || strings.Contains(app.View(), "下单失败") {
+		t.Fatal("x 应关闭下单结果面板")
+	}
+}
+
+// 结果未知（可能已成交）优先级最高：自动单也要弹面板，并提示先对账。
+func TestTUIOrderAmbiguousPanel(t *testing.T) {
+	app, fe := bootApp(t)
+	app.autoOn = true
+	err := &okx.AmbiguousError{Op: "option_order", Err: errors.New("timeout")}
+	m, cmd := app.Update(orderResultMsg{
+		kind: "option", key: "opt|BTC-USD-261106-80000-C", auto: true,
+		label: "卖出 CALL BTC-USD-261106-80000-C 1 张", err: err,
+	})
+	app = m.(App)
+	if cmd != nil {
+		runCmd(t, cmd)
+	}
+	if app.orderFeedback == nil || !app.orderFeedback.ambiguous {
+		t.Fatalf("结果未知应弹面板: %+v", app.orderFeedback)
+	}
+	if body := app.View(); !strings.Contains(body, "结果未知") || !strings.Contains(body, "不要重复下单") {
+		t.Fatalf("缺少对账提示:\n%s", body)
+	}
+	if len(fe.autoFailRows) != 1 {
+		t.Fatalf("自动失败记录应落盘: %d", len(fe.autoFailRows))
+	}
+}
+
+// 自动单的普通行情失败不弹大红框（避免每分钟刷屏），仍写入 autoNote/失败记录。
+func TestTUIAutoFailureStaysCompact(t *testing.T) {
+	app, fe := bootApp(t)
+	app.autoOn = true
+	app.orderFeedback = nil
+	m, cmd := app.Update(orderResultMsg{
+		kind: "option", key: "opt|BTC-USD-261106-80000-C", auto: true,
+		label: "卖出 CALL BTC-USD-261106-80000-C 1 张",
+		err:   errors.New("行情变动：当前卖方 APR 低于要求"),
+	})
+	app = m.(App)
+	if cmd != nil {
+		runCmd(t, cmd)
+	}
+	if app.orderFeedback != nil {
+		t.Fatalf("自动普通失败不应弹面板: %+v", app.orderFeedback)
+	}
+	if !app.flashIsErr || len(fe.autoFailRows) != 1 {
+		t.Fatalf("自动失败仍应显示 flash 并落盘: flash=%q rows=%d", app.flash, len(fe.autoFailRows))
+	}
+}
+
+// 数量校验错误显示在输入框下方，且开始改数字后自动消失。
+func TestTUIOrderInputErrorInline(t *testing.T) {
+	app, _ := bootApp(t)
+	m, _ := app.Update(tea.WindowSizeMsg{Width: 80, Height: 40})
+	app = m.(App)
+	m, _ = app.Update(key('o'))
+	app = m.(App)
+	if !app.inputMode {
+		t.Fatal("o 应进入数量输入")
+	}
+	app.input.SetValue("0")
+	m, _ = app.Update(enter())
+	app = m.(App)
+	if !app.inputMode || !app.flashIsErr {
+		t.Fatalf("数量 0 应留在输入层并报错: input=%v flash=%q", app.inputMode, app.flash)
+	}
+	if panel := app.orderPanel(); !strings.Contains(panel, "数量需为正数") {
+		t.Fatalf("输入框下应显示错误:\n%s", panel)
+	}
+	// 输入一个数字后旧错误清除。
+	m, _ = app.Update(key('1'))
+	app = m.(App)
+	if app.flashIsErr || strings.Contains(app.orderPanel(), "数量需为正数") {
+		t.Fatalf("修改数量后旧错误应清除: flash=%q", app.flash)
+	}
+}
+
+// 手动单成功但触发风控「只提示不拦截」：保留黄色面板，避免提示一闪而过。
+func TestTUIOrderWarningPanel(t *testing.T) {
+	app, _ := bootApp(t)
+	m, _ := app.Update(tea.WindowSizeMsg{Width: 90, Height: 40})
+	app = m.(App)
+	m, _ = app.Update(orderResultMsg{
+		kind: "option", key: "opt|BTC-USD-261106-80000-C",
+		label: "卖出 CALL BTC-USD-261106-80000-C 2 张",
+		out: executor.Outcome{
+			Detail:   "已提交（sim-local）",
+			Warnings: []string{"单笔 1520 USDT 超过上限 1200，已放行（仅提示）"},
+		},
+	})
+	app = m.(App)
+	if app.orderFeedback == nil || app.orderFeedback.err != "" {
+		t.Fatalf("带提示的成功应生成结果面板: %+v", app.orderFeedback)
+	}
+	body := app.View()
+	for _, want := range []string{"已提交 · 有提示", "已提交（sim-local）", "超过上限", "x 关闭"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("提示面板缺少 %q:\n%s", want, body)
+		}
+	}
+}
+
+// DCY 拉取失败时，空状态必须显示真实原因（如 50105 Passphrase），
+// 而不是笼统地让用户「需要 API Key」。
+func TestTUIEmptyHintShowsDCYError(t *testing.T) {
+	app, _ := bootApp(t)
+	app.snap.DCYAvailable = false
+	app.snap.Warn = "双币赢不可用（需实盘 API Key；模拟盘无金融产品）→ [双币赢产品(C): okx api error: code=50105 msg=Request header OK-ACCESS-PASSPHRASE incorrect. → Passphrase 不正确]"
+	app.settings.APIKey = "configured-key"
+	hint := app.emptyHint()
+	for _, want := range []string{"DCY 不可用", "50105", "Passphrase 不正确"} {
+		if !strings.Contains(hint, want) {
+			t.Fatalf("空状态缺少 %q:\n%s", want, hint)
+		}
+	}
+	// 有明确错误时不应再显示误导性的「未配置 Key」。
+	if strings.Contains(hint, "未配置实盘 API Key") {
+		t.Fatalf("已配置 Key 时仍提示未配置:\n%s", hint)
 	}
 }

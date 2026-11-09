@@ -38,6 +38,9 @@ func (c cliExec) boot() (executor.Mode, *executor.Executor, error) {
 		return m, nil, err
 	}
 	stg, settingsErr := st.LoadSettings()
+	if stg.CredsError != "" {
+		fmt.Fprintf(os.Stderr, "[warn] %s\n", stg.CredsError)
+	}
 
 	// API 凭证：启动参数/环境变量优先；都为空时回落 settings.json（Web 设置页维护）。
 	key, secret, passphrase := resolveAPICreds(c.apiKey, c.secret, c.passphrase, stg)
@@ -319,6 +322,26 @@ func resolveAPICreds(key, secret, passphrase string, st store.Settings) (string,
 		return st.APIKey, st.APISecret, st.APIPassphrase
 	}
 	return "", "", ""
+}
+
+// resolveCLICreds 给 --dump / --smoke / --optdebug 这类只读诊断用：
+// 启动参数/环境变量优先，否则回落 settings.json（与 TUI/Web 一致）。
+// 诊断命令不应因为没带 --key 就假装「没有 API Key」。
+func resolveCLICreds(storeDir, key, secret, passphrase string) (string, string, string) {
+	st, err := store.New(storeDir)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[warn] 数据目录不可用，仅用启动参数/环境变量: %v\n", err)
+		return key, secret, passphrase
+	}
+	s, err := st.LoadSettings()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "[warn] 读取 settings.json 失败，仅用启动参数/环境变量: %v\n", err)
+		return key, secret, passphrase
+	}
+	if s.CredsError != "" {
+		fmt.Fprintf(os.Stderr, "[warn] %s\n", s.CredsError)
+	}
+	return resolveAPICreds(key, secret, passphrase, s)
 }
 
 // runRedeemQuote 查询提前赎回报价：展示赎回币种/金额、相对本金的盈亏、有效期。

@@ -252,7 +252,7 @@ type APIError struct {
 
 // hint 为常见业务错误码补充人类指引。
 var hint = map[string]string{
-	"50105": "Passphrase 不正确：passphrase 是创建 API Key 时 YOU 自己设置的那串口令（不是 OKX 发的），检查是否漏拷/多空格/引号",
+	"50105": "Passphrase 不正确：passphrase 是创建 API Key 时 YOU 自己设置的那串口令（不是 OKX 发的，也不是 Web 授权码），检查是否漏拷/多空格/引号",
 	"50106": "IP 白名单未配置或不匹配：OKX 校验的是「出口 IP」（代理生效时=代理出口）。若报文里的 IP 是 IPv6，而白名单只填了 IPv4：说明代理链路走了 IPv6 出口（或代理未生效）——在代理侧强制 IPv4 出口（如 Clash ipv6: false），或把该 IPv6 加进白名单",
 	"50110": "IP 不在 API Key 白名单：(上方报文的出口 IP) 加入白名单或换不绑 IP 的 Key；用 --egress 核对代理出口 IP，报文为 IPv6 时按 50106 处理",
 	"50102": "签名时间戳偏差超过 30s：请校对本机时间/时区",
