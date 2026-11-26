@@ -99,12 +99,15 @@ func ShortOptionAPR(q OptQuote, spotPrice float64, now time.Time) (apr, days flo
 	}
 	premium := bid * q.CtVal
 	var premiumUSD float64
-	switch q.SettleCcy {
-	case "USDT", "USD":
+	switch SettleKind(q.SettleCcy, q.InstID) {
+	case 'U':
 		// 稳定币/美元计价期权（如 _UM）：premium 已是美元口径，无需换算
 		premiumUSD = premium
 	default:
 		// 币本位（BTC/ETH/SOL 结算）：premium × 现货折 USD
+		if spotPrice <= 0 {
+			return 0, 0, fmt.Errorf("missing spot for coin-settled option %s", q.InstID)
+		}
 		premiumUSD = premium * spotPrice
 	}
 	notional := q.Strike * q.CtVal

@@ -167,3 +167,75 @@ func TestSubmitDCDAdvisoryRiskCapsWarn(t *testing.T) {
 		t.Fatalf("应提示累计 Delta 超限，实际 %v", out.Warnings)
 	}
 }
+
+// 回归：live 模式的组合风控不能把历史 sim_orders.jsonl 纸面单计入在持。
+func TestLiveRiskIgnoresSimPaperOrders(t *testing.T) {
+	st, err := store.New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if err := st.SaveSim(store.SimOrder{
+		ID: "sim-old", Kind: "dcd", Mode: string(ModeSimLocal),
+		ProductID: "BTC-USDT-OLD-P", OptType: 'P', Strike: 97000,
+		AbsYield: 0.02, Amt: 500, InvestCcy: "USDT", AmtUSDT: 500,
+		ExpTime: now.Add(20 * 24 * time.Hour), CreatedAt: now, State: "open",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	lim := DefaultLimits()
+	lim.DCDDeltaExposureUSDT = 50
+	e := New(ModeLive, nil, NewGuard(lim), st, func(string) (float64, error) { return 100000, nil })
+	pos, err := e.openDCDPositions("BTC")
+	if err != nil {
+		t.Fatalf("openDCDPositions: %v", err)
+	}
+	if len(pos) != 0 {
+		t.Fatalf("live 模式不应加载纸面单，实际 %+v", pos)
+	}
+}
+
+// 回归：StressMaxLossUSDT 与 TotalExposureUSDT 解耦时必须按策略资金上限拦截。
+func TestStressCapDecoupledFromTotalExposure(t *testing.T) {
+	lim := DefaultLimits()
+	lim.TotalExposureUSDT = 5000 // 账户已有大额在持
+	lim.PerOrderUSDT = 500
+	lim.DCDDeltaExposureUSDT = 0
+	lim.StressShockPct = 0.30
+	lim.StressLossPct = 0.10
+	lim.StressMaxLossUSDT = 50 // 策略资金 500 × 10%
+	e := riskTestExecutor(t, lim)
+
+	// K=95k, spot=100k → 单笔 200 USDT 在 -30% 下亏 200×(1-70/95)=52.6 > 50
+	p := riskTestProduct(time.Now(), 95000, 0.02)
+	_, err := e.SubmitDCD(p, 200)
+	var le *LimitError
+	if !errors.As(err, &le) || le.Field != "stress_loss" {
+		t.Fatalf("应按 StressMaxLossUSDT=50 拒绝，实际 %v", err)
+	}
+}
+
+// 回归：现货跌破老仓行权价（实值）时 |delta| 必须大于 0.5（趋近 1.0），不能按 0.5 低估；
+// 同时 CALL 产品不套用 PUT 压力/Delta 风控。
+func TestDCDRiskITMDeltaAndCallBypass(t *testing.T) {
+	now := time.Now()
+	itm := dcdRiskPos{Strike: 95000, AbsYield: 0.015, ExpTime: now.Add(15 * 24 * time.Hour)}
+	if d := dcdDeltaWithRef(itm, 80000, now, 0.55); d <= 0.70 {
+		t.Fatalf("深度实值 PUT |delta| 应远高于 0.5，实际 %.4f", d)
+	}
+
+	lim := DefaultLimits()
+	lim.TotalExposureUSDT = 1000
+	lim.PerOrderUSDT = 500
+	lim.DCDDeltaExposureUSDT = 10
+	lim.StressMaxLossUSDT = 10
+	e := riskTestExecutor(t, lim)
+	callProd := riskTestProduct(now, 120000, 0.02)
+	callProd.OptType = "C"
+	callProd.NotionalCcy = "BTC"
+	callProd.MinSize = okx.FlexReal(0.001)
+	callProd.StepSz = okx.FlexReal(0.001)
+	if err := e.checkDCDRisk(callProd, 100); err != nil {
+		t.Fatalf("CALL 产品不应触发 PUT 组合风控: %v", err)
+	}
+}

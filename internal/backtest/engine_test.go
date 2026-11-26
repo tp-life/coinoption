@@ -188,3 +188,16 @@ func TestPortfolioCapStress(t *testing.T) {
 		t.Fatalf("大额组合应触发压力上限，实际 %q", why)
 	}
 }
+
+// 现价跌破行权价进入实值时，portfolioCapAt 必须按实时 |delta| 重估在持头寸，
+// 防止回测用入场旧 delta 低估下跌期间的组合敞口。
+func TestPortfolioCapAtUsesLiveDeltaOnDrawdown(t *testing.T) {
+	p := strategy.DefaultParams()
+	cfg := Config{Capital: 1000}.norm()
+	// 入场时 0.10 delta、本金 100；现价已跌到 800（行权价 900 深度 ITM），实时 |delta| > 0.7。
+	pos := []*openPos{{entryIdx: 0, expIdx: 14, principal: 100, delta: 0.10, strike: 900, iv: 0.5}}
+	d := strategy.Decision{Row: strategy.MatchRow{Strike: 700, Spot: 800}, Delta: 0.10}
+	if why := portfolioCapAt(pos, d, 50, 800, 7, 0.5, cfg, p); why != "delta_exposure_cap" {
+		t.Fatalf("在持头寸转 ITM 后应触发 delta_exposure_cap，实际 %q", why)
+	}
+}

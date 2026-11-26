@@ -156,7 +156,11 @@ func WithProxy(proxyURL string) Option {
 			return
 		}
 		c.proxyURL = u
-		c.http.Transport = &http.Transport{Proxy: http.ProxyURL(u)}
+		tr := &http.Transport{Proxy: http.ProxyURL(u)}
+		c.http.Transport = tr
+		if c.httpWrite != nil {
+			c.httpWrite.Transport = tr
+		}
 	}
 }
 

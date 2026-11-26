@@ -26,10 +26,12 @@ type Limits struct {
 	// DCDDeltaExposureUSDT DCY 组合累计 |delta|×本金 上限（0 = 不启用）。
 	// 由 settings.CapitalUSDT × DcyDeltaExposurePct 派生。
 	DCDDeltaExposureUSDT float64 `json:"dcdDeltaExposureUsdt,omitempty"`
-	// StressShockPct / StressLossPct：现货下跌 shock 时的组合浮亏上限
-	// （StressLossPct 按 TotalExposureUSDT≈资金 的比例计）。
-	StressShockPct float64 `json:"stressShockPct,omitempty"`
-	StressLossPct  float64 `json:"stressLossPct,omitempty"`
+	// StressShockPct / StressLossPct：现货下跌 shock 时的组合浮亏上限；
+	// StressMaxLossUSDT 若 > 0 优先按策略资金（CapitalUSDT × StressMaxLossPct）
+	// 计，避免 TotalExposureUSDT / --limits 覆盖放大压力上限；0 时回落 TotalExposureUSDT×StressLossPct。
+	StressShockPct    float64 `json:"stressShockPct,omitempty"`
+	StressLossPct     float64 `json:"stressLossPct,omitempty"`
+	StressMaxLossUSDT float64 `json:"stressMaxLossUsdt,omitempty"`
 }
 
 // DefaultLimits plan §2.4 定稿。

@@ -22,14 +22,23 @@ type SettleResult struct {
 	Note         string  // 人读说明
 }
 
-// SettleDual 双币赢到期结算。
-//   - C 方向（高卖）：投入 BTC。到期结算价 ≥ strike → 被行权，按 strike 换成 USDT
-//     交付（本金与收益均以 USDT 计）；否则收回 BTC。
-//   - P 方向（低买）：投入 USDT。到期结算价 < strike → 被行权，USDT 按 strike 换成
-//     BTC 交付；否则收回 USDT。
+// SettleDual 双币赢到期结算（默认标的币 BTC；多标的请用 SettleDualCcy）。
+func SettleDual(optType rune, strike, absYield, amt, settlePx float64) (SettleResult, error) {
+	return SettleDualCcy("BTC", optType, strike, absYield, amt, settlePx)
+}
+
+// SettleDualCcy 双币赢到期结算（显式指定标的币，如 BTC / ETH / SOL）：
+//   - C 方向（高卖）：投入 baseCcy。到期结算价 ≥ strike → 被行权，按 strike 换成 USDT
+//     交付（本金与收益均以 USDT 计）；否则收回 baseCcy。
+//   - P 方向（低买）：投入 USDT。到期结算价 ≤ strike → 被行权，USDT 按 strike 换成
+//     baseCcy 交付（本金与收益均以 baseCcy 计，与 OKX 官方 FAQ 一致）；否则收回 USDT。
 //
 // absYield 为绝对收益率（小数）：收益 = 本金 × absYield，币种跟随交付方向。
-func SettleDual(optType rune, strike, absYield, amt, settlePx float64) (SettleResult, error) {
+func SettleDualCcy(baseCcy string, optType rune, strike, absYield, amt, settlePx float64) (SettleResult, error) {
+	baseCcy = strings.ToUpper(strings.TrimSpace(baseCcy))
+	if baseCcy == "" {
+		baseCcy = "BTC"
+	}
 	if amt <= 0 {
 		return SettleResult{}, fmt.Errorf("申购量必须为正: %.2f", amt)
 	}
@@ -41,31 +50,30 @@ func SettleDual(optType rune, strike, absYield, amt, settlePx float64) (SettleRe
 		yield := amt * absYield
 		if settlePx >= strike {
 			// 被行权：本金按 strike 换成 USDT，收益也按 strike 折成 USDT。
-			// 之前写成 amt*absYield（BTC 数量）却标 USDT，少乘了 strike（差 10^5 倍）。
 			return SettleResult{
 				Exercised:    true,
 				PrincipalCcy: "USDT", PrincipalSz: amt * strike,
 				YieldCcy: "USDT", YieldSz: yield * strike,
-				Note: fmt.Sprintf("结算价 %.2f ≥ 行权价 %.2f：BTC 被按行权价“卖掉”，交付 %.6f USDT",
-					settlePx, strike, amt*strike),
+				Note: fmt.Sprintf("结算价 %.2f ≥ 行权价 %.2f：%s 被按行权价“卖掉”，交付 %.6f USDT",
+					settlePx, strike, baseCcy, amt*strike),
 			}, nil
 		}
 		return SettleResult{
 			Exercised:    false,
-			PrincipalCcy: "BTC", PrincipalSz: amt,
-			YieldCcy: "BTC", YieldSz: yield,
-			Note: fmt.Sprintf("结算价 %.2f < 行权价 %.2f：留币 %.6f BTC，收益 %.6f BTC",
-				settlePx, strike, amt, yield),
+			PrincipalCcy: baseCcy, PrincipalSz: amt,
+			YieldCcy: baseCcy, YieldSz: yield,
+			Note: fmt.Sprintf("结算价 %.2f < 行权价 %.2f：留币 %.6f %s，收益 %.6f %s",
+				settlePx, strike, amt, baseCcy, yield, baseCcy),
 		}, nil
 	case 'P':
-		if settlePx < strike {
+		if settlePx <= strike {
 			sz := amt / strike
 			return SettleResult{
 				Exercised:    true,
-				PrincipalCcy: "BTC", PrincipalSz: sz,
-				YieldCcy: "BTC", YieldSz: sz * absYield,
-				Note: fmt.Sprintf("结算价 %.2f < 行权价 %.2f：USDT 被“买成” BTC，收 %.6f BTC",
-					settlePx, strike, sz),
+				PrincipalCcy: baseCcy, PrincipalSz: sz,
+				YieldCcy: baseCcy, YieldSz: sz * absYield,
+				Note: fmt.Sprintf("结算价 %.2f ≤ 行权价 %.2f：USDT 被“买成” %s，收 %.6f %s",
+					settlePx, strike, baseCcy, sz, baseCcy),
 			}, nil
 		}
 		yield := amt * absYield
@@ -73,7 +81,7 @@ func SettleDual(optType rune, strike, absYield, amt, settlePx float64) (SettleRe
 			Exercised:    false,
 			PrincipalCcy: "USDT", PrincipalSz: amt,
 			YieldCcy: "USDT", YieldSz: yield,
-			Note: fmt.Sprintf("结算价 %.2f ≥ 行权价 %.2f：收回 USDT，收益 %.6f USDT",
+			Note: fmt.Sprintf("结算价 %.2f > 行权价 %.2f：收回 USDT，收益 %.6f USDT",
 				settlePx, strike, yield),
 		}, nil
 	default:
@@ -91,7 +99,7 @@ func SettleOptionShortLoss(optType rune, strike, settlePx, sz, ctVal float64, se
 		return 0, settleCcy, "空持仓"
 	}
 	others := sz * ctVal
-	coinSettled := settleCcy != "" && settleCcy != "USD" && settleCcy != "USDT"
+	coinSettled := settleCcy != "" && !isUSD(settleCcy)
 	switch optType {
 	case 'C':
 		if settlePx > strike {
@@ -167,7 +175,7 @@ func (e *Executor) SettleDue(now time.Time) ([]store.SimOrder, error) {
 		upd.State, upd.SettledAt, upd.SettlePx = "settled", now, spotPx
 		switch o.Kind {
 		case "dcd":
-			r, rerr := SettleDual(o.OptType, o.Strike, o.AbsYield, o.Amt, spotPx)
+			r, rerr := SettleDualCcy(base, o.OptType, o.Strike, o.AbsYield, o.Amt, spotPx)
 			if rerr != nil {
 				if firstErr == nil {
 					firstErr = fmt.Errorf("结算 %s: %w", o.ID, rerr)

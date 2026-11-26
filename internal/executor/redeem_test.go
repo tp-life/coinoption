@@ -92,7 +92,7 @@ func TestCheckRedeemable(t *testing.T) {
 	now := time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
 	day := 24 * time.Hour
 	base := okx.DCDOrder{
-		OrdID: "ord", State: "live", ExpTime: now.Add(5 * 24 * time.Hour).UnixMilli(),
+		OrdID: "ord", State: "live", ExpTime: okx.FlexInt(now.Add(5 * 24 * time.Hour).UnixMilli()),
 		RedeemStartTime: okx.FlexInt(now.Add(-24 * time.Hour).UnixMilli()),
 		RedeemEndTime:   okx.FlexInt(now.Add(48 * time.Hour).UnixMilli()),
 	}
@@ -119,7 +119,7 @@ func TestCheckRedeemable(t *testing.T) {
 	}
 
 	near := base
-	near.ExpTime = now.Add(30 * time.Minute).UnixMilli()
+	near.ExpTime = okx.FlexInt(now.Add(30 * time.Minute).UnixMilli())
 	if err := CheckRedeemable(near, now); err == nil {
 		t.Fatal("距到期 <1h 应拒绝")
 	}

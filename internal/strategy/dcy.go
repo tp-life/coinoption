@@ -151,6 +151,9 @@ func DecideDCY(row MatchRow, now time.Time, p Params) Decision {
 	}
 
 	// ── Universe ──
+	if base := strings.ToUpper(strings.TrimSpace(currencyOf(row.Uly))); base != "" && base != "BTC" && base != "ETH" {
+		return reject(ActionUnaligned, ReasonUnsupportedUnder)
+	}
 	if row.OptType != 'P' || row.InvestCcy != "USDT" {
 		return reject(ActionUnaligned, ReasonUnsupportedSide)
 	}
@@ -356,8 +359,13 @@ func SortDCY(ds []Decision) {
 		if wa, wb := weight[a.Action], weight[b.Action]; wa != wb {
 			return wa > wb
 		}
-		if a.Action == ActionSubscribeDual && a.Score != b.Score {
-			return a.Score > b.Score
+		if a.Action == ActionSubscribeDual {
+			if a.Score != b.Score {
+				return a.Score > b.Score
+			}
+			if a.EdgeVsOption != b.EdgeVsOption {
+				return a.EdgeVsOption > b.EdgeVsOption
+			}
 		}
 		if !a.Row.ExpTime.Equal(b.Row.ExpTime) {
 			return a.Row.ExpTime.Before(b.Row.ExpTime)

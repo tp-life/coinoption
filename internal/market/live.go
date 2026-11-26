@@ -51,6 +51,7 @@ type Live struct {
 	rvPct       float64
 	rvWarn      string
 	greeks      map[string]float64
+	optIVs      map[string]float64
 	greeksWarn  string
 	ivNow       float64
 	ivPct       float64
@@ -129,7 +130,7 @@ func (l *Live) bootstrap() error {
 	rvWindow := l.p.RVWindowDays
 	l.mu.Unlock()
 	est, rvWarn := fetchVol(l.c, l.uly, rvWindow)
-	greeks, gwarn := fetchGreeks(l.c, l.parent, l.um)
+	greeks, optIVs, gwarn := fetchOptSummary(l.c, l.parent, l.um)
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -141,7 +142,7 @@ func (l *Live) bootstrap() error {
 	l.applyDCDLocked(dcds)
 	l.rv30, l.rv30Raw, l.rv7, l.rvEwma, l.rvPct = est.Entry, est.RV30, est.RV7, est.EWMA, est.Pct
 	l.rvWarn = rvWarn
-	l.greeks, l.greeksWarn = greeks, gwarn
+	l.greeks, l.optIVs, l.greeksWarn = greeks, optIVs, gwarn
 	l.chainWarn = append(iwarns, twarns...)
 	l.snap = l.buildLocked()
 	l.lastBuild = time.Now()
@@ -221,8 +222,8 @@ func (l *Live) buildLocked() *Snapshot {
 	}
 	spotMap := map[string]float64{l.base: snap.SpotPrice}
 	snap.OptionRows = strategy.RankOptions(l.instruments, tickers, spotMap, now)
-	// 市场 IV 代理 + 历史分位（采样按小时限速，分位有缓存，500ms 重组不重复排序）。
-	l.ivNow = medianPutIV(tickers, now, l.p.TenorMinDays, l.p.TenorMaxDays)
+	// 市场 IV 代理 + 历史分位（采样按小时限速，分位对实时 IV 做二分查找，无滞后）。
+	l.ivNow = medianPutIVWithMeta(tickers, l.instruments, l.optIVs, now, l.p.TenorMinDays, l.p.TenorMaxDays)
 	l.ivPct = -1
 	if l.ivh != nil && l.ivNow > 0 {
 		l.ivPct = l.ivh.Observe(now, l.uly, l.ivNow)
@@ -392,12 +393,15 @@ func (l *Live) refreshRV() {
 	l.mu.Unlock()
 }
 
-// refreshGreeks 刷新 opt-summary Delta（5 分钟一次，失败保留上次）。
+// refreshGreeks 刷新 opt-summary Delta 与 IV（5 分钟一次，失败保留上次）。
 func (l *Live) refreshGreeks() {
-	greeks, warn := fetchGreeks(l.c, l.parent, l.um)
+	greeks, optIVs, warn := fetchOptSummary(l.c, l.parent, l.um)
 	l.mu.Lock()
 	if len(greeks) > 0 {
 		l.greeks = greeks
+	}
+	if len(optIVs) > 0 {
+		l.optIVs = optIVs
 	}
 	l.greeksWarn = warn
 	l.dirty = true

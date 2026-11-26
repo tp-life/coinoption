@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tp/coinoption/internal/okx"
@@ -127,6 +128,17 @@ func (e *Executor) SetRiskCaps(dcdDeltaUSDT, stressShockPct, stressLossPct float
 	e.guard.SetLimits(lim)
 }
 
+// SetStressMaxLoss 设置按策略资金派生的压力浮亏绝对上限（USDT），
+// 防止账户 TotalExposureUSDT / --limits 覆盖把策略压力上限一起放大。
+func (e *Executor) SetStressMaxLoss(maxLossUSDT float64) {
+	lim := e.guard.Snapshot().Limits
+	if maxLossUSDT < 0 {
+		maxLossUSDT = 0
+	}
+	lim.StressMaxLossUSDT = maxLossUSDT
+	e.guard.SetLimits(lim)
+}
+
 // SpotOf 币种现价（结算基准 / 审计展示用）。
 func (e *Executor) SpotOf(ccy string) (float64, error) { return e.toUSDT(1, ccy) }
 
@@ -199,6 +211,7 @@ func (e *Executor) submitOption(instID string, sz, limPx float64, advisory bool)
 // 低于 minAPR 时放弃（自动执行防止“1 秒前的决策、下单时 edge 已消失”）。
 func (e *Executor) SubmitOptionChecked(instID string, sz, limPx, minAPR float64) (Outcome, error) {
 	defer e.invalidatePositions()
+	e.SettleDueQuiet()
 	p, err := e.optPrecheck(instID, sz, limPx)
 	if err != nil {
 		return Outcome{}, err
@@ -263,6 +276,9 @@ func (e *Executor) optPrecheck(instID string, sz, limPx float64) (optPlan, error
 	// 方向缺失/未知时后续 rune(ins.OptType[0]) 会 panic；这里前置拒绝。
 	if _, ok := strategy.ParseOptType(ins.OptType); !ok {
 		return optPlan{}, fmt.Errorf("合约方向缺失/非法（optType=%q）: %s", ins.OptType, instID)
+	}
+	if minSz := parseFloatz(ins.MinSz); minSz > 0 && sz < minSz {
+		return optPlan{}, fmt.Errorf("张数 %.4f 低于合约最小下单量 %.4f", sz, minSz)
 	}
 	ctVal := parseFloatz(ins.CtVal)
 	base := ins.CtValCcy
@@ -530,7 +546,7 @@ func (e *Executor) submitDCDLive(p okx.DCDProduct, amt, amtUSDT float64, invest 
 		return Outcome{}, err
 	}
 	qs, err := e.client.PostDCDQuote(okx.DCDQuoteRequest{
-		ProductID: p.ProductID, NotionalSz: amt, NotionalCcy: p.NotionalCcy,
+		ProductID: p.ProductID, NotionalSz: amt, NotionalCcy: invest,
 	})
 	if err != nil {
 		e.guard.Release(amtUSDT)
@@ -542,7 +558,7 @@ func (e *Executor) submitDCDLive(p okx.DCDProduct, amt, amtUSDT float64, invest 
 	// 报价是最终成交口径：若实时绝对收益明显低于快照（行情/额度变化），
 	// 不再按过期决策下单。报价端点的 absYield 出现过百分数形态，先归一到
 	// 小数口径再比较，否则 1.7 vs 0.017 会让这道保护永远通过。
-	quotedYield := normalizeQuoteYield(q.AbsYield, float64(p.AbsYield))
+	quotedYield := normalizeQuoteYield(float64(q.AbsYield), float64(p.AbsYield))
 	if p.AbsYield > 0 && quotedYield > 0 && quotedYield < float64(p.AbsYield)*0.995 {
 		if advisory {
 			warns = append(warns, fmt.Sprintf("实时报价收益 %.4f%% 低于快照 %.4f%%（已按提示继续）",
@@ -557,6 +573,7 @@ func (e *Executor) submitDCDLive(p okx.DCDProduct, amt, amtUSDT float64, invest 
 		}
 	}
 	res, err := e.client.PostDCDTrade(q.QuoteID)
+	e.invalidatePlatformCaches()
 	if err != nil {
 		// 交易 POST 结果未知时不能释放敞口（可能已申购成功）。
 		if okx.IsAmbiguous(err) {
@@ -712,10 +729,16 @@ func settleHint(p optPlan) string {
 	return ccy
 }
 
-func simID(kind string) string { return fmt.Sprintf("sim-%s-%d", kind, time.Now().UnixNano()) }
+var orderIDSeq atomic.Uint64
+
+func simID(kind string) string {
+	return fmt.Sprintf("sim-%s-%d-%d", kind, time.Now().UnixNano(), orderIDSeq.Add(1))
+}
 
 // newClOrdID 客户端订单号（OKX 要求 ≤32 位字母数字）：用于超时后对账/去重。
-func newClOrdID() string { return fmt.Sprintf("co%d", time.Now().UnixNano()) }
+func newClOrdID() string {
+	return fmt.Sprintf("co%d%04d", time.Now().UnixNano(), orderIDSeq.Add(1)%10000)
+}
 
 // normalizeQuoteYield 把 DCY 报价的 absYield 归一到小数口径。
 // 产品列表是小数（0.017 = 1.7%），但 quote 端点曾出现百分数（1.7）。

@@ -245,3 +245,18 @@ func TestNormalizeQuoteYield(t *testing.T) {
 		}
 	}
 }
+
+// 回归：非 BTC 标的（如 ETH）行权时交付币种应为 ETH 而非写死 BTC；
+// 且 PUT 结算价等于行权价（≤ 目标价）按 OKX 官方规则应被行权。
+func TestSettleDualCcyETHAndAtTheMoneyPut(t *testing.T) {
+	r, err := SettleDualCcy("ETH", 'P', 3000, 0.02, 3000, 3000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !r.Exercised || r.PrincipalCcy != "ETH" || r.YieldCcy != "ETH" {
+		t.Fatalf("ETH PUT 结算价=行权价应行权交付 ETH: %+v", r)
+	}
+	if !nearly(r.PrincipalSz, 1.0) || !nearly(r.YieldSz, 0.02) {
+		t.Fatalf("交付量不符: %+v", r)
+	}
+}

@@ -1,8 +1,11 @@
 package okx
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/url"
+	"strconv"
+	"strings"
 )
 
 // ─── 双币赢（DCD, Dual Currency Deposit）── 官方分节：金融产品/双币赢 ───
@@ -23,6 +26,8 @@ const (
 type DCDResult struct {
 	OrdID string `json:"ordId"`
 	State string `json:"state"`
+	SCode string `json:"sCode"`
+	SMsg  string `json:"sMsg"`
 }
 
 // DCDCurrencyPair 可用币对。
@@ -64,21 +69,56 @@ type DCDProduct struct {
 // DCDQuoteRequest 报价请求。
 type DCDQuoteRequest struct {
 	ProductID   string  `json:"productId"`
-	NotionalSz  float64 `json:"notionalSz,string"`
+	NotionalSz  float64 `json:"notionalSz"`
 	NotionalCcy string  `json:"notionalCcy"`
+}
+
+// MarshalJSON 把 NotionalSz 始终格式化为非科学计数法的十进制字符串
+// （默认 float64 ",string" 在 <1e-4 时会输出 "5e-05"，会被 OKX 拒绝）。
+func (r DCDQuoteRequest) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		ProductID   string `json:"productId"`
+		NotionalSz  string `json:"notionalSz"`
+		NotionalCcy string `json:"notionalCcy"`
+	}{
+		ProductID:   r.ProductID,
+		NotionalSz:  strconv.FormatFloat(r.NotionalSz, 'f', -1, 64),
+		NotionalCcy: r.NotionalCcy,
+	})
+}
+
+// flexText 兼容字符串与裸数字的文本字段（OKX 金融接口部分数值字段形态不统一）。
+type flexText string
+
+func (s *flexText) UnmarshalJSON(b []byte) error {
+	raw := strings.TrimSpace(string(b))
+	if raw == "" || raw == "null" {
+		*s = ""
+		return nil
+	}
+	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+		var v string
+		if err := json.Unmarshal(b, &v); err != nil {
+			return err
+		}
+		*s = flexText(v)
+		return nil
+	}
+	*s = flexText(raw)
+	return nil
 }
 
 // DCDQuote 报价响应（quoteId 有效期内才能下单）。
 type DCDQuote struct {
-	QuoteID             string  `json:"quoteId"`
-	ProductID           string  `json:"productId"`
-	AbsYield            float64 `json:"absYield,string"`
-	AnnualizedYield     float64 `json:"annualizedYield,string"`
-	NotionalSz          string  `json:"notionalSz"`
-	NotionalCcy         string  `json:"notionalCcy"`
-	InterestAccrualTime int64   `json:"interestAccrualTime,string"`
-	ValidUntil          int64   `json:"validUntil,string"`
-	IdxPx               string  `json:"idxPx"`
+	QuoteID             string   `json:"quoteId"`
+	ProductID           string   `json:"productId"`
+	AbsYield            flexReal `json:"absYield"`
+	AnnualizedYield     flexReal `json:"annualizedYield"`
+	NotionalSz          flexText `json:"notionalSz"`
+	NotionalCcy         string   `json:"notionalCcy"`
+	InterestAccrualTime flexInt  `json:"interestAccrualTime"`
+	ValidUntil          flexInt  `json:"validUntil"`
+	IdxPx               flexText `json:"idxPx"`
 }
 
 // GetDCDCurrencyPairs 可用币对。
@@ -121,6 +161,9 @@ func (c *Client) PostDCDTrade(quoteID string) ([]DCDResult, error) {
 	}
 	if r == nil {
 		return nil, errNoData
+	}
+	if r.SCode != "" && r.SCode != "0" {
+		return nil, fmt.Errorf("双币赢下单被拒 sCode=%s sMsg=%s", r.SCode, r.SMsg)
 	}
 	return []DCDResult{*r}, nil
 }
@@ -172,9 +215,9 @@ type DCDOrder struct {
 	SettleSz        string `json:"settleSz"`
 	SettleCcy       string `json:"settleCcy"`
 	SettlePx        string `json:"settlePx"`
-	ExpTime         int64  `json:"expTime,string"`
-	CTime           int64  `json:"cTime,string"`
-	UTime           int64  `json:"uTime,string"`
+	ExpTime         flexInt `json:"expTime"`
+	CTime           flexInt `json:"cTime"`
+	UTime           flexInt `json:"uTime"`
 	// 提前赎回窗口（毫秒）；0 = 该产品/币对不支持提前赎回（BTC/ETH 币对）。
 	RedeemStartTime flexInt `json:"redeemStartTime"`
 	RedeemEndTime   flexInt `json:"redeemEndTime"`
@@ -217,6 +260,9 @@ func (c *Client) PostDCDRedeem(ordID, quoteID string) ([]DCDResult, error) {
 	}
 	if r == nil {
 		return nil, errNoData
+	}
+	if r.SCode != "" && r.SCode != "0" {
+		return nil, fmt.Errorf("双币赢提前赎回被拒 sCode=%s sMsg=%s", r.SCode, r.SMsg)
 	}
 	return []DCDResult{*r}, nil
 }

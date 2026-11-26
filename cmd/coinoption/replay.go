@@ -172,11 +172,24 @@ func conclusion(runs []backtest.Result) string {
 	} else {
 		b.WriteString("· 硬门槛有成交：请核对成交笔数是否足以覆盖 6 个月 ≥30 笔的验收标准。\n")
 	}
-	// Δmax 对比：同样 beta/口径下，回撤是否真的下降。
+	// Δmax 对比：必须在同一 beta 下比较（取有成交的最大 beta，否则取首档 beta），
+	// 避免后续 beta=0.95（0 成交）覆盖掉 beta=1.0 的有效回测数据。
+	refBeta := -1.0
+	for _, r := range strict {
+		if r.Entries > 0 && r.Config.Beta > refBeta {
+			refBeta = r.Config.Beta
+		}
+	}
+	if refBeta < 0 && len(strict) > 0 {
+		refBeta = strict[0].Config.Beta
+	}
 	for _, pair := range []struct{ a, b float64 }{{0.30, 0.20}, {0.30, 0.25}} {
 		var aDD, bDD, aN, bN float64
 		var foundA, foundB bool
 		for _, r := range strict {
+			if math.Abs(r.Config.Beta-refBeta) > 1e-9 {
+				continue
+			}
 			if math.Abs(r.Config.MaxAbsDelta-pair.a) < 1e-9 {
 				aDD, aN, foundA = r.MaxDDPct, float64(r.Entries), true
 			}
@@ -186,8 +199,8 @@ func conclusion(runs []backtest.Result) string {
 		}
 		if foundA && foundB {
 			b.WriteString(fmt.Sprintf(
-				"· Δmax %.2f → %.2f：成交 %.0f → %.0f 笔，最大回撤 %.2f%% → %.2f%%。%s\n",
-				pair.a, pair.b, aN, bN, aDD, bDD,
+				"· Δmax %.2f → %.2f（beta=%.2f）：成交 %.0f → %.0f 笔，最大回撤 %.2f%% → %.2f%%。%s\n",
+				pair.a, pair.b, refBeta, aN, bN, aDD, bDD,
 				deltaVerdict(aDD, bDD, aN, bN)))
 		}
 	}

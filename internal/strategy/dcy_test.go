@@ -261,4 +261,100 @@ func TestMatchWithGreeksFillsDelta(t *testing.T) {
 	if rows[0].OptDelta != 0 {
 		t.Fatalf("无 greeks 时应为 0，实际 %v", rows[0].OptDelta)
 	}
+	if rows[0].IVPct != -1 {
+		t.Fatalf("Match 初始 IVPct 应为 -1（未采样），实际 %v", rows[0].IVPct)
+	}
+}
+
+// 回归：同日同价同时有币本位（0h 差）与 U 本位（8h 差）合约时，USDT 低买必须优先匹配 U 本位，
+// 避免仅因时刻差被币本位压过而误判 settle_mismatch。
+func TestMatchPrefersSameSettleOverSubDayGap(t *testing.T) {
+	now := time.Date(2026, 11, 3, 8, 0, 0, 0, time.UTC)
+	dcyExp := now.Add(15*24*time.Hour + 8*time.Hour) // 16:00 UTC
+	optCoinExp := dcyExp                             // 16:00 UTC（0h 差，币本位）
+	optUMExp := now.Add(15 * 24 * time.Hour)         // 08:00 UTC（8h 差，同 UTC 日，U 本位）
+
+	insCoin := okx.Instrument{
+		InstID: "BTC-USD-261118-75000-P", Uly: "BTC-USD", OptType: "P",
+		ExpTime: formatMS(optCoinExp), CtVal: "1", CtMult: "0.01", SettleCcy: "BTC",
+	}
+	insUM := okx.Instrument{
+		InstID: "BTC-USD_UM-261118-75000-P", Uly: "BTC-USD_UM", OptType: "P",
+		ExpTime: formatMS(optUMExp), CtVal: "1", CtMult: "0.01", SettleCcy: "USDT",
+	}
+	ticks := []okx.OptionTicker{
+		{InstID: insCoin.InstID, BidPx: "0.02", BidSz: "10"},
+		{InstID: insUM.InstID, BidPx: "1100", BidSz: "10"},
+	}
+	dcd := okx.DCDProduct{
+		ProductID: "BTC-USDT-261118-75000-P", BaseCcy: "BTC", QuoteCcy: "USDT",
+		NotionalCcy: "USDT", OptType: "P", Uly: "BTC-USD",
+		Strike: okx.FlexReal(75000), AbsYield: okx.FlexReal(0.02), AnnualizedYield: okx.FlexReal(0.48),
+		MinSize: okx.FlexReal(10), MaxSize: okx.FlexReal(100000), ExpTime: okx.FlexInt(dcyExp.UnixMilli()),
+	}
+	rows := Match([]okx.DCDProduct{dcd}, []okx.Instrument{insCoin, insUM}, ticks, map[string]float64{"BTC": 80000}, now)
+	if len(rows) != 1 || rows[0].OptInstID != insUM.InstID || rows[0].SettleMismatch {
+		t.Fatalf("应优先 U 本位同日合约 %s，实际 %+v", insUM.InstID, rows)
+	}
+}
+
+func formatMS(t time.Time) string {
+	return time.UnixMilli(t.UnixMilli()).UTC().Format("") + int64ToStr(t.UnixMilli())
+}
+
+func int64ToStr(v int64) string {
+	if v == 0 {
+		return "0"
+	}
+	var b [24]byte
+	i := len(b)
+	for v > 0 {
+		i--
+		b[i] = byte('0' + v%10)
+		v /= 10
+	}
+	return string(b[i:])
+}
+
+// 回归：v2 策略只支持 BTC/ETH，SOL 等标的应返回 unsupported_underlying。
+func TestDecideDCYRejectsUnsupportedUnderlying(t *testing.T) {
+	now := time.Date(2026, 11, 3, 8, 0, 0, 0, time.UTC)
+	row := dcyRow(now)
+	row.Uly = "SOL-USDT"
+	d := DecideDCY(row, now, DefaultParams())
+	if d.Action != ActionUnaligned || d.ReasonCode != ReasonUnsupportedUnder {
+		t.Fatalf("SOL 应判 unsupported_underlying，实际 %s/%s", d.Action, d.ReasonCode)
+	}
+}
+
+// 回归：ShortOptionAPR 在 _UM 合约缺失 SettleCcy 时应按 U 本位计价，不能乘 spotPrice。
+func TestShortOptionAPRInfersUMSettleKind(t *testing.T) {
+	now := time.Date(2026, 11, 3, 8, 0, 0, 0, time.UTC)
+	q := OptQuote{
+		InstID: "BTC-USD_UM-261113-75000-P", OptType: 'P', Strike: 75000,
+		Expiry: now.Add(10 * 24 * time.Hour), BidPx: "1000", CtVal: 0.01, SettleCcy: "",
+	}
+	apr, _, err := ShortOptionAPR(q, 80000, now)
+	if err != nil {
+		t.Fatalf("ShortOptionAPR: %v", err)
+	}
+	if apr > 1.0 || apr < 0.4 {
+		t.Fatalf("_UM 缺 SettleCcy 时不应乘 spotPrice，got apr=%.4f", apr)
+	}
+}
+
+// 回归：Score 并列时 SortDCY 与 BestDCY 按 EdgeVsOption 降序。
+func TestSortAndBestDCYTieBreakByEdge(t *testing.T) {
+	now := time.Date(2026, 11, 3, 8, 0, 0, 0, time.UTC)
+	a := Decision{Action: ActionSubscribeDual, ReasonCode: ReasonDCYOK, Score: 0.1, EdgeVsOption: 0.001, Row: MatchRow{ProductID: "A", ExpTime: now}}
+	b := Decision{Action: ActionSubscribeDual, ReasonCode: ReasonDCYOK, Score: 0.1, EdgeVsOption: 0.005, Row: MatchRow{ProductID: "B", ExpTime: now}}
+	ds := []Decision{a, b}
+	SortDCY(ds)
+	if ds[0].Row.ProductID != "B" {
+		t.Fatalf("SortDCY Score 并列应选高 edge 的 B，实际 %s", ds[0].Row.ProductID)
+	}
+	best, ok := BestDCY([]Decision{a, b})
+	if !ok || best.Row.ProductID != "B" {
+		t.Fatalf("BestDCY Score 并列应选高 edge 的 B，实际 %+v", best)
+	}
 }

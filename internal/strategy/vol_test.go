@@ -148,3 +148,22 @@ func TestPercentileRank(t *testing.T) {
 		t.Fatalf("样本不足应返回 -1，实际 %v", got)
 	}
 }
+
+func TestImpliedVolPutRejectsBelowIntrinsic(t *testing.T) {
+	// S=80k, K=90k 的 ITM put 内在价值 10,000；价格 1,800 < 内在价值必须报错，不能返回 1e-4。
+	if iv, err := ImpliedVolPut(1800, 80_000, 90_000, 15.0/365); err == nil {
+		t.Fatalf("低于内在价值应报错，实际 iv=%v", iv)
+	}
+}
+
+func TestEstimateVolInsufficientPctIsNegOne(t *testing.T) {
+	closes := make([]float64, 40)
+	closes[0] = 100
+	for i := 1; i < len(closes); i++ {
+		closes[i] = closes[i-1] * 1.01
+	}
+	est := EstimateVolWindow(closes, 30)
+	if est.Pct != -1 {
+		t.Fatalf("历史样本不足 60 时 Pct 应为 -1，实际 %v", est.Pct)
+	}
+}

@@ -87,7 +87,13 @@ func ImpliedVolPut(price, S, K, T float64) (float64, error) {
 	if price >= K {
 		return 0, errors.New("price >= strike")
 	}
+	if intrinsic := K - S; intrinsic > 0 && price <= intrinsic {
+		return 0, errors.New("price <= intrinsic")
+	}
 	lo, hi := 1e-4, 5.0
+	if BSPut(S, K, T, lo) > price {
+		return 0, errors.New("price below min")
+	}
 	if BSPut(S, K, T, hi) < price {
 		return 0, errors.New("price above max")
 	}
@@ -253,7 +259,7 @@ func EstimateVolWindow(closes []float64, window int) VolEstimate {
 	if window < 2 {
 		window = 30
 	}
-	var e VolEstimate
+	e := VolEstimate{Pct: -1}
 	e.RV7, _ = volOrZero(closes, 7)
 	e.RV30, _ = volOrZero(closes, 30)
 	e.RV90, _ = volOrZero(closes, 90)

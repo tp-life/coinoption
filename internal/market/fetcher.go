@@ -24,13 +24,22 @@ type Fetcher struct {
 
 	mu           sync.Mutex
 	p            strategy.Params
-	live         *Live
-	liveCancel   context.CancelFunc
-	liveRetry    time.Time
-	liveStarting chan struct{} // 非 nil = WS bootstrap 在途（避免持锁做网络 I/O）
+	lives        map[string]*liveHandle
+	liveRetry    map[string]time.Time
+	liveStarting map[string]chan struct{} // 非 nil = 该标的 WS bootstrap 在途（避免持锁做网络 I/O）
 	rest         map[string]restEntry
 
 	restMu sync.Mutex
+}
+
+// maxLiveUnderlyings 允许同时保持的实时 WS 标的数量上限（BTC/ETH/SOL 等），
+// 防止自动交易盯 BTC 时用户在 Web 切看 ETH/SOL 导致每秒反复断连重建 WS。
+const maxLiveUnderlyings = 4
+
+type liveHandle struct {
+	live     *Live
+	cancel   context.CancelFunc
+	lastUsed time.Time
 }
 
 type restEntry struct {
@@ -59,34 +68,30 @@ func (f *Fetcher) FetchSnapshot(uly string) (*Snapshot, error) {
 
 func (f *Fetcher) liveSnapshot(uly string, p strategy.Params) (*Snapshot, error) {
 	f.mu.Lock()
-	if f.live != nil && f.live.uly == uly {
-		l := f.live
+	if h := f.lives[uly]; h != nil {
+		h.lastUsed = time.Now()
+		l := h.live
 		f.mu.Unlock()
 		return l.Snapshot(), nil
 	}
-	// 已有 bootstrap 在途：等它结束再重新判断，避免并发建两条 WS。
+	// 已有该标的 bootstrap 在途：等它结束再重新判断，避免并发建两条 WS。
 	// 关键点是**不持锁做网络 I/O**——否则 SetParams/Close 会被 WS 握手卡住，
 	// 设置页保存、退出 TUI 都会跟着挂起。
-	if wait := f.liveStarting; wait != nil {
+	if wait := f.liveStarting[uly]; wait != nil {
 		f.mu.Unlock()
 		<-wait
 		return f.liveSnapshot(uly, p)
 	}
-	if f.live != nil {
-		f.live.Close()
-		f.live = nil
-	}
-	if f.liveCancel != nil {
-		f.liveCancel()
-		f.liveCancel = nil
-	}
 	// 刚失败过就先用 REST 兜底一小段时间，避免每次刷新都卡在 WS 初始化。
-	if time.Now().Before(f.liveRetry) {
+	if until, ok := f.liveRetry[uly]; ok && time.Now().Before(until) {
 		f.mu.Unlock()
 		return f.restSnapshot(uly, p)
 	}
+	if f.liveStarting == nil {
+		f.liveStarting = make(map[string]chan struct{}, 4)
+	}
 	wait := make(chan struct{})
-	f.liveStarting = wait
+	f.liveStarting[uly] = wait
 	f.mu.Unlock()
 
 	l := NewLive(f.C, uly, p)
@@ -94,18 +99,42 @@ func (f *Fetcher) liveSnapshot(uly string, p strategy.Params) (*Snapshot, error)
 	ctx, cancel := context.WithCancel(context.Background())
 	err := l.Start(ctx)
 
+	var evicted *liveHandle
 	f.mu.Lock()
-	f.liveStarting = nil
+	delete(f.liveStarting, uly)
 	close(wait)
 	if err != nil {
-		f.liveRetry = time.Now().Add(30 * time.Second)
+		if f.liveRetry == nil {
+			f.liveRetry = make(map[string]time.Time, 4)
+		}
+		f.liveRetry[uly] = time.Now().Add(30 * time.Second)
 		f.mu.Unlock()
 		cancel()
 		return f.restSnapshot(uly, p)
 	}
-	f.live = l
-	f.liveCancel = cancel
+	if f.lives == nil {
+		f.lives = make(map[string]*liveHandle, maxLiveUnderlyings)
+	}
+	if len(f.lives) >= maxLiveUnderlyings {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, h := range f.lives {
+			if oldestKey == "" || h.lastUsed.Before(oldestTime) {
+				oldestKey, oldestTime = k, h.lastUsed
+			}
+		}
+		if oldestKey != "" {
+			evicted = f.lives[oldestKey]
+			delete(f.lives, oldestKey)
+		}
+	}
+	f.lives[uly] = &liveHandle{live: l, cancel: cancel, lastUsed: time.Now()}
 	f.mu.Unlock()
+
+	if evicted != nil {
+		evicted.live.Close()
+		evicted.cancel()
+	}
 
 	// bootstrap 期间设置页可能改过阈值：以最新参数为准。
 	l.SetParams(f.params())
@@ -140,9 +169,12 @@ func (f *Fetcher) restSnapshot(uly string, p strategy.Params) (*Snapshot, error)
 func (f *Fetcher) SetParams(p strategy.Params) {
 	f.mu.Lock()
 	f.p = p
-	l := f.live
+	lives := make([]*Live, 0, len(f.lives))
+	for _, h := range f.lives {
+		lives = append(lives, h.live)
+	}
 	f.mu.Unlock()
-	if l != nil {
+	for _, l := range lives {
 		l.SetParams(p)
 	}
 }
@@ -152,16 +184,17 @@ func (f *Fetcher) Params() strategy.Params {
 	return f.params()
 }
 
-// Close 释放 WS 连接（测试/退出时调用）。
+// Close 释放所有 WS 连接（测试/退出时调用）。
 func (f *Fetcher) Close() {
 	f.mu.Lock()
-	if f.live != nil {
-		f.live.Close()
-		f.live = nil
-	}
-	if f.liveCancel != nil {
-		f.liveCancel()
-		f.liveCancel = nil
+	handles := make([]*liveHandle, 0, len(f.lives))
+	for k, h := range f.lives {
+		handles = append(handles, h)
+		delete(f.lives, k)
 	}
 	f.mu.Unlock()
+	for _, h := range handles {
+		h.live.Close()
+		h.cancel()
+	}
 }

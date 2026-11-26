@@ -2528,7 +2528,7 @@ function openOrder(kind, d) {
     if (perNotional > 0) {
       info.push("每张名义 ≈ " + trimDec(perNotional, 2) + " USDT（1 张 = " + trimDec(ctVal, 4) + " " + base + " × 现价 " + fmtNum(spot) + "）");
       if (bid > 0) {
-        const prem = bid * ctVal * ((settle === "USDT" || settle === "USD") ? 1 : spot);
+        const prem = bid * ctVal * (settleKind(settle, r.optInstId) === "U" ? 1 : spot);
         info.push("卖 1 张约收权利金 ≈ " + trimDec(prem, 2) + " USDT（扣 0.03% 手续费前）");
       }
     } else {
@@ -2815,9 +2815,10 @@ func New(fetcher SnapshotFetcher, uly string, addr string, opts ...ServerOption)
 			return
 		}
 		q := r.URL.Query()
-		snapUly := q.Get("uly")
-		if snapUly == "" {
-			snapUly = uly
+		snapUly := orderUly(q.Get("uly"), uly)
+		if !validUly(snapUly) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "uly 需形如 BTC-USDT"})
+			return
 		}
 		day, side, settle, err := parseFilters(q)
 		if err != nil {
@@ -2875,9 +2876,10 @@ func New(fetcher SnapshotFetcher, uly string, addr string, opts ...ServerOption)
 	})
 	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
-		snapUly := q.Get("uly")
-		if snapUly == "" {
-			snapUly = uly
+		snapUly := orderUly(q.Get("uly"), uly)
+		if !validUly(snapUly) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "uly 需形如 BTC-USDT"})
+			return
 		}
 		day, side, settle, err := parseFilters(q)
 		if err != nil {
@@ -3208,7 +3210,7 @@ func New(fetcher SnapshotFetcher, uly string, addr string, opts ...ServerOption)
 	if cfg.auth != nil {
 		handler = cfg.auth.wrap(mux)
 	}
-	return &http.Server{
+	srv := &http.Server{
 		Addr:    addr,
 		Handler: handler,
 		// 无超时的 http.Server 会被慢连接拖住（本服务还暴露下单接口）。
@@ -3217,6 +3219,10 @@ func New(fetcher SnapshotFetcher, uly string, addr string, opts ...ServerOption)
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+	if cfg.auto != nil {
+		srv.RegisterOnShutdown(cfg.auto.Close)
+	}
+	return srv
 }
 
 // handleSaveSettings 合并保存设置：只覆盖请求里出现的字段，校验后落盘并热更新。
@@ -3399,7 +3405,7 @@ func handleSaveSettings(w http.ResponseWriter, r *http.Request, cfg serverConfig
 	if credsChanged && st.APIKey != "" {
 		st.CredsError = ""
 	}
-	applySettings(cfg, c, st)
+	applySettings(cfg, c, st, req.AutoTrade != nil)
 	if st.AutoTrade != prevAuto {
 		if rec, ok := cfg.trader.(interface{ RecordAudit(store.AuditEvent) error }); ok {
 			mode := ""
@@ -3453,7 +3459,9 @@ func paramsFromSettings(st store.Settings, cfg serverConfig) strategy.Params {
 }
 
 // applySettings 把设置热更新到风控（资金总额 + 绝对上限）、行情层（阈值）与自动引擎。
-func applySettings(cfg serverConfig, c *cachedFetcher, st store.Settings) {
+// autoChanged=true 时才同步 auto.SetEnabled，避免修改无关设置（如资金/API Key）
+// 时冲掉自动引擎状态或把启动 fail-closed 的引擎意外打开。
+func applySettings(cfg serverConfig, c *cachedFetcher, st store.Settings, autoChanged bool) {
 	// --limits 显式指定时，风控上限以启动参数为准；否则保存一次设置就会把它
 	// 用资金派生值覆盖掉（单笔从 2000 变成 capital×40% 等）。
 	if cfg.trader != nil && !cfg.limitsOverride {
@@ -3471,11 +3479,16 @@ func applySettings(cfg serverConfig, c *cachedFetcher, st store.Settings) {
 	}); ok {
 		rc.SetRiskCaps(st.CapitalUSDT*st.DcyDeltaExposurePct, st.StressShockPct/100, st.StressMaxLossPct/100)
 	}
+	if sm, ok := cfg.trader.(interface{ SetStressMaxLoss(float64) }); ok {
+		sm.SetStressMaxLoss(st.CapitalUSDT * st.StressMaxLossPct / 100)
+	}
 	p := paramsFromSettings(st, cfg)
 	c.SetParams(p)
 	if cfg.auto != nil {
 		cfg.auto.SetParams(p)
-		cfg.auto.SetEnabled(st.AutoTrade)
+		if autoChanged {
+			cfg.auto.SetEnabled(st.AutoTrade)
+		}
 	}
 }
 

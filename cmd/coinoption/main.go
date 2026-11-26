@@ -89,6 +89,7 @@ func main() {
 			mode: *mode, proxy: *proxy,
 			apiKey: *apiKey, secret: *secret, passphrase: *passphrase,
 			storeDir: *storeDir, uly: *uly, limitsOverride: *limits,
+			noLock: *noLock,
 		}
 		var err error
 		switch {
@@ -158,10 +159,23 @@ func main() {
 			st     *store.Store
 		)
 		if !*readOnly {
+			dir, derr := store.ResolveDir(*storeDir)
+			if derr != nil {
+				fmt.Fprintf(os.Stderr, "数据目录不可用: %v\n", derr)
+				os.Exit(1)
+			}
+			// 先抢独占锁再 boot / SyncLiveGuard：避免第二个进程在被锁拦截前写入 restore 审计。
+			if lk, lerr := acquireStoreLock(dir, *noLock); lerr != nil {
+				fmt.Fprintf(os.Stderr, "❌ %v\n", lerr)
+				os.Exit(1)
+			} else if lk != nil {
+				defer lk.Close()
+			}
 			cli := cliExec{
 				mode: *mode, proxy: *proxy,
 				apiKey: *apiKey, secret: *secret, passphrase: *passphrase,
 				storeDir: *storeDir, uly: *uly, limitsOverride: *limits,
+				noLock: *noLock,
 			}
 			var err error
 			_, ex, err = cli.boot()
@@ -189,16 +203,6 @@ func main() {
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "数据目录不可用: %v\n", err)
 				os.Exit(1)
-			}
-		}
-		// 只读看板不装配执行器、不下单，允许与 TUI 并存（否则「TUI 盯盘 + 浏览器看板」
-		// 这种最常见的只读组合会被锁死）。会写风控/订单的进程才抢独占锁。
-		if !*readOnly {
-			if lk, lerr := acquireStoreLock(st.Dir(), *noLock); lerr != nil {
-				fmt.Fprintf(os.Stderr, "❌ %v\n", lerr)
-				os.Exit(1)
-			} else if lk != nil {
-				defer lk.Close()
 			}
 		}
 		settings, err := st.LoadSettings()
@@ -326,21 +330,27 @@ func main() {
 		}
 	default:
 		// TUI 主模式：行情 fetcher + executor（--mode 决定执行路径；sim-local 也可无 Key）
+		dir, derr := store.ResolveDir(*storeDir)
+		if derr != nil {
+			fmt.Fprintf(os.Stderr, "数据目录不可用: %v\n", derr)
+			os.Exit(1)
+		}
+		if lk, lerr := acquireStoreLock(dir, *noLock); lerr != nil {
+			fmt.Fprintf(os.Stderr, "❌ %v\n", lerr)
+			os.Exit(1)
+		} else if lk != nil {
+			defer lk.Close()
+		}
 		cli := cliExec{
 			mode: *mode, proxy: *proxy,
 			apiKey: *apiKey, secret: *secret, passphrase: *passphrase,
 			storeDir: *storeDir, uly: *uly, limitsOverride: *limits,
+			noLock: *noLock,
 		}
 		_, ex, err := cli.boot()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "executor 装配失败: %v\n", err)
 			os.Exit(1)
-		}
-		if lk, lerr := acquireStoreLock(ex.Store().Dir(), *noLock); lerr != nil {
-			fmt.Fprintf(os.Stderr, "❌ %v\n", lerr)
-			os.Exit(1)
-		} else if lk != nil {
-			defer lk.Close()
 		}
 		if ex.Mode() == executor.ModeLive {
 			if msg, err := ex.SyncLiveGuard(); err != nil {

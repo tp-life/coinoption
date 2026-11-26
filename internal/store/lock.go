@@ -55,7 +55,7 @@ func AcquireLock(dir string) (*Lock, error) {
 	}
 	// 写入 PID 便于排查；失败不影响锁本身。
 	_ = f.Truncate(0)
-	if _, err := f.WriteAt([]byte(fmt.Sprintf("%d\n", os.Getpid())), 0); err != nil {
+	if _, err := f.WriteAt([]byte(fmt.Sprintf("%d\n", os.Getpid())), 0); err == nil {
 		_ = f.Sync()
 	}
 	l := &Lock{f: f, path: path}

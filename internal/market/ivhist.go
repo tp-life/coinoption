@@ -27,8 +27,14 @@ type IVHistory struct {
 	loaded bool
 	rows   map[string][]ivSample
 	lastAt map[string]time.Time
-	pct    map[string]float64 // 上次计算的分位缓存（避免 500ms 重组时反复排序）
+	sorted map[string]sortedIVCache // 已排序历史样本缓存（避免 500ms 重组重复排序，同时实时响应新 IV）
 	warn   string
+}
+
+type sortedIVCache struct {
+	vals    []float64
+	builtAt time.Time
+	ready   bool
 }
 
 type ivSample struct {
@@ -51,7 +57,7 @@ func NewIVHistory(path string) *IVHistory {
 		path:   path,
 		rows:   make(map[string][]ivSample, 2),
 		lastAt: make(map[string]time.Time, 2),
-		pct:    make(map[string]float64, 2),
+		sorted: make(map[string]sortedIVCache, 2),
 	}
 }
 
@@ -65,7 +71,7 @@ func (h *IVHistory) Warn() string {
 	return h.warn
 }
 
-// Observe 记录一个 IV 样本（按标的限速 1 条/小时），返回**加入样本前**的分位。
+// Observe 记录一个 IV 样本（按标的限速 1 条/小时），返回当前 iv 在历史分布中的分位。
 //
 // 返回 -1 表示样本不足（不要据此决策）；否则为 0~100。
 func (h *IVHistory) Observe(now time.Time, uly string, iv float64) float64 {
@@ -81,15 +87,47 @@ func (h *IVHistory) Observe(now time.Time, uly string, iv float64) float64 {
 		hist = append(hist, s)
 		h.rows[uly] = hist
 		h.lastAt[uly] = now
-		h.pct[uly] = percentileLocked(hist, now, iv)
+		delete(h.sorted, uly)
 		h.appendLocked(s)
 	}
-	if p, ok := h.pct[uly]; ok {
-		return p
+	return h.percentileCachedLocked(uly, now, iv)
+}
+
+func (h *IVHistory) percentileCachedLocked(uly string, now time.Time, iv float64) float64 {
+	c, ok := h.sorted[uly]
+	if !ok || now.Sub(c.builtAt) >= 15*time.Minute || c.builtAt.After(now) {
+		vals, ready := buildSortedWindow(h.rows[uly], now)
+		c = sortedIVCache{vals: vals, builtAt: now, ready: ready}
+		h.sorted[uly] = c
 	}
-	// 首次查询已有历史：算一次并缓存。
-	h.pct[uly] = percentileLocked(hist, now, iv)
-	return h.pct[uly]
+	if !c.ready || len(c.vals) == 0 {
+		return -1
+	}
+	le := sort.SearchFloat64s(c.vals, iv)
+	for le < len(c.vals) && c.vals[le] <= iv {
+		le++
+	}
+	return float64(le) / float64(len(c.vals)) * 100
+}
+
+func buildSortedWindow(rows []ivSample, now time.Time) ([]float64, bool) {
+	cut := now.Add(-ivLookback)
+	vals := make([]float64, 0, len(rows))
+	oldest := now
+	for _, r := range rows {
+		if r.Ts.Before(cut) || r.Ts.After(now.Add(time.Minute)) {
+			continue
+		}
+		vals = append(vals, r.IV)
+		if r.Ts.Before(oldest) {
+			oldest = r.Ts
+		}
+	}
+	if len(vals) < ivMinSamples || now.Sub(oldest) < ivMinSpan {
+		return nil, false
+	}
+	sort.Float64s(vals)
+	return vals, true
 }
 
 // Percentile 不写样本，只查询当前值在历史中的分位（0~100；-1=样本不足）。
@@ -165,9 +203,12 @@ func (h *IVHistory) loadLocked(now time.Time) {
 			continue
 		}
 		var s ivSample
-		if err := json.Unmarshal([]byte(line), &s); err != nil || s.IV <= 0 || s.Ts.Before(cut) {
+		if err := json.Unmarshal([]byte(line), &s); err != nil || s.IV <= 0 {
 			bad++
 			continue
+		}
+		if s.Ts.Before(cut) {
+			continue // 超过保留期正常淘汰，不算损坏行
 		}
 		h.rows[s.Uly] = append(h.rows[s.Uly], s)
 		if s.Ts.After(h.lastAt[s.Uly]) {

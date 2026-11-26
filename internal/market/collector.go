@@ -131,15 +131,16 @@ func fetchWith(c *okx.Client, dcyUly string, p strategy.Params, ivh *IVHistory) 
 	snapshot.RV7, snapshot.RVEWMA, snapshot.RVPct = est.RV7, est.EWMA, est.Pct
 	snapshot.RVWarn = rvWarn
 
-	// 2c. 期权 Greeks（opt-summary）：用平台 Delta 取代「IV 反解」，拿不到就
-	// 静默回退（DecideDCY 自己会从 bidIV 反解）。
-	greeks, gwarn := fetchGreeks(c, parentChain, umChain)
+	// 2c. 期权 Greeks（opt-summary）：用平台 Delta 取代「IV 反解」，同时收集 bidVol/markVol
+	// 作为期权链 IV 数据源（OKX /market/tickers 本身不返回 bidVol/optType/expTime）。
+	greeks, optIVs, gwarn := fetchOptSummary(c, parentChain, umChain)
 	snapshot.Greeks = len(greeks) > 0
 	snapshot.GreeksW = gwarn
 	// 2d. 期权链 PUT 买盘 IV 中位数 → IV 历史分位（样品不足时 pct=-1）。
-	snapshot.IVNow = medianPutIV(tickers, now, p.TenorMinDays, p.TenorMaxDays)
+	// key 统一用 dcyUly（如 BTC-USDT），与 market.Live / iv_samples.jsonl 一致。
+	snapshot.IVNow = medianPutIVWithMeta(tickers, instruments, optIVs, now, p.TenorMinDays, p.TenorMaxDays)
 	if ivh != nil && snapshot.IVNow > 0 {
-		snapshot.IVPct = ivh.Observe(now, base, snapshot.IVNow)
+		snapshot.IVPct = ivh.Observe(now, dcyUly, snapshot.IVNow)
 	} else {
 		snapshot.IVPct = -1
 	}
@@ -243,7 +244,14 @@ func fetchVol(c *okx.Client, instID string, window int) (strategy.VolEstimate, s
 // fetchGreeks 拉期权链的 Delta（/public/opt-summary），返回 instId → |delta|。
 // 两条链（币本位 BTC-USD / U 本位 BTC-USD_UM）都尝试，任一成功即可用。
 func fetchGreeks(c *okx.Client, chains ...string) (map[string]float64, string) {
-	out := make(map[string]float64, 128)
+	deltas, _, warn := fetchOptSummary(c, chains...)
+	return deltas, warn
+}
+
+// fetchOptSummary 拉取 /public/opt-summary，返回 instId → |delta| 与 instId → IV（bidVol 优先，回退 markVol）。
+func fetchOptSummary(c *okx.Client, chains ...string) (deltas map[string]float64, ivs map[string]float64, warn string) {
+	deltas = make(map[string]float64, 128)
+	ivs = make(map[string]float64, 128)
 	var lastErr string
 	ok := 0
 	for _, uly := range chains {
@@ -257,50 +265,127 @@ func fetchGreeks(c *okx.Client, chains ...string) (map[string]float64, string) {
 		}
 		ok++
 		for _, r := range rows {
-			v, perr := strconv.ParseFloat(strings.TrimSpace(r.Delta), 64)
-			if perr != nil || v == 0 {
-				continue
+			if v, perr := strconv.ParseFloat(strings.TrimSpace(r.Delta), 64); perr == nil && v != 0 {
+				deltas[r.InstID] = math.Abs(v)
 			}
-			out[r.InstID] = math.Abs(v)
+			if iv := parseIVDecimal(r.BidVol); iv > 0 {
+				ivs[r.InstID] = iv
+			} else if iv := parseIVDecimal(r.MarkVol); iv > 0 {
+				ivs[r.InstID] = iv
+			}
 		}
 	}
 	if ok == 0 && lastErr != "" {
-		return nil, "opt-summary 不可用（Delta 退回 IV 反解）: " + lastErr
+		return nil, nil, "opt-summary 不可用（Delta 退回 IV 反解）: " + lastErr
 	}
-	return out, ""
+	return deltas, ivs, ""
+}
+
+func parseIVDecimal(raw string) float64 {
+	v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil || v <= 0 || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	if v > 3 { // 个别接口返回百分数
+		v /= 100
+	}
+	return v
 }
 
 // medianPutIV 期权链 PUT 买盘 IV 的中位数（限定期限窗口）。
-// 作为「当前市场 IV」的横截面代理：比单张 DCY 的隐含 IV 稳定，也不依赖
-// 双币赢是否有在售产品。
 func medianPutIV(tickers []okx.OptionTicker, now time.Time, minDays, maxDays float64) float64 {
+	return medianPutIVWithMeta(tickers, nil, nil, now, minDays, maxDays)
+}
+
+// medianPutIVWithMeta 期权链 PUT 买盘 IV 的中位数（限定期限窗口）。
+// 兼容 OKX 真实响应：/market/tickers 与 WS 推送不返回 optType/expTime/bidVol，
+// 因此按「ticker 字段 → instruments 元数据 → instId 解析」逐级补齐，并回落到
+// opt-summary 的 bidVol/markVol。
+func medianPutIVWithMeta(tickers []okx.OptionTicker, instruments []okx.Instrument,
+	summaryIV map[string]float64, now time.Time, minDays, maxDays float64) float64 {
 	if minDays <= 0 {
 		minDays = 10
 	}
 	if maxDays <= 0 {
 		maxDays = 30
 	}
+	instByID := make(map[string]okx.Instrument, len(instruments))
+	for _, ins := range instruments {
+		instByID[ins.InstID] = ins
+	}
+	resolveTypeAndExp := func(instID, optType, expStr string) (string, time.Time, bool) {
+		ot := strings.ToUpper(strings.TrimSpace(optType))
+		if ot == "" {
+			if ins, ok := instByID[instID]; ok {
+				ot = strings.ToUpper(strings.TrimSpace(ins.OptType))
+			}
+		}
+		if ot == "" {
+			if segs := strings.Split(instID, "-"); len(segs) == 5 {
+				ot = strings.ToUpper(strings.TrimSpace(segs[4]))
+			}
+		}
+		var exp time.Time
+		if ms, err := strconv.ParseInt(strings.TrimSpace(expStr), 10, 64); err == nil && ms > 0 {
+			exp = time.UnixMilli(ms).UTC()
+		}
+		if exp.IsZero() {
+			if ins, ok := instByID[instID]; ok {
+				if ms, err := strconv.ParseInt(strings.TrimSpace(ins.ExpTime), 10, 64); err == nil && ms > 0 {
+					exp = time.UnixMilli(ms).UTC()
+				}
+			}
+		}
+		if exp.IsZero() {
+			if day := strategy.InstExpiryDay(instID); day != "" {
+				if t, err := time.Parse("2006-01-02", day); err == nil {
+					exp = time.Date(t.Year(), t.Month(), t.Day(), 8, 0, 0, 0, time.UTC)
+				}
+			}
+		}
+		return ot, exp, !exp.IsZero()
+	}
+
 	vals := make([]float64, 0, len(tickers))
+	seen := make(map[string]struct{}, len(tickers))
 	for _, t := range tickers {
-		if strings.ToUpper(strings.TrimSpace(t.OptType)) != "P" {
+		ot, exp, ok := resolveTypeAndExp(t.InstID, t.OptType, t.ExpTime)
+		if !ok || ot != "P" {
 			continue
 		}
-		ms, err := strconv.ParseInt(strings.TrimSpace(t.ExpTime), 10, 64)
-		if err != nil || ms <= 0 {
-			continue
-		}
-		days := time.UnixMilli(ms).Sub(now).Hours() / 24
+		days := exp.Sub(now).Hours() / 24
 		if days < minDays || days > maxDays {
 			continue
 		}
-		v, err := strconv.ParseFloat(strings.TrimSpace(t.BidIV), 64)
-		if err != nil || v <= 0 {
+		iv := parseIVDecimal(t.BidIV)
+		if iv <= 0 && summaryIV != nil {
+			iv = summaryIV[t.InstID]
+		}
+		if iv <= 0 {
 			continue
 		}
-		if v > 3 { // 个别接口返回百分数
-			v /= 100
+		if t.InstID != "" {
+			seen[t.InstID] = struct{}{}
 		}
-		vals = append(vals, v)
+		vals = append(vals, iv)
+	}
+	// 兜底：若 opt-summary 里有不在 tickers 里的 PUT 合约 IV，一并纳入。
+	for instID, iv := range summaryIV {
+		if iv <= 0 {
+			continue
+		}
+		if _, dup := seen[instID]; dup {
+			continue
+		}
+		ot, exp, ok := resolveTypeAndExp(instID, "", "")
+		if !ok || ot != "P" {
+			continue
+		}
+		days := exp.Sub(now).Hours() / 24
+		if days < minDays || days > maxDays {
+			continue
+		}
+		vals = append(vals, iv)
 	}
 	if len(vals) == 0 {
 		return 0

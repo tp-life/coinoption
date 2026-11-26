@@ -1559,9 +1559,9 @@ func (a App) autoCandidate() (*orderDraft, string) {
 				amt = float64(prod.MaxSize)
 			}
 			if prod.StepSz > 0 {
-				amt = math.Floor(amt/float64(prod.StepSz)) * float64(prod.StepSz)
+				amt = math.Floor(amt/float64(prod.StepSz)+1e-9) * float64(prod.StepSz)
 			}
-			if amt <= 0 {
+			if amt <= 0 || (prod.MinSize > 0 && amt < float64(prod.MinSize)) {
 				continue
 			}
 			amt = math.Round(amt*1e8) / 1e8
@@ -2125,13 +2125,13 @@ func (a App) optionUnitText(d *orderDraft) string {
 	return text
 }
 
-// optionPremiumPer 单张权利金的 USDT 估值：币本位按现货折算，USDT/USD 本位直接计。
+// optionPremiumPer 单张权利金的 USDT 估值：币本位按现货折算，USDT/USD/USDC 本位直接计。
 func (a App) optionPremiumPer(d *orderDraft) float64 {
 	if d == nil || d.bid <= 0 || d.ctVal <= 0 {
 		return 0
 	}
-	switch d.settle {
-	case "USDT", "USD":
+	switch strategy.SettleKind(d.settle, d.instID) {
+	case 'U':
 		return d.bid * d.ctVal
 	default:
 		if a.snap == nil || a.snap.SpotPrice <= 0 {

@@ -180,6 +180,7 @@ func Run(bars []Bar, cfg Config, p strategy.Params) Result {
 			dayEst = strategy.EstimateVolWindow(closes[:i+1], p.RVWindowDays)
 		}
 		// 1) 到期结算（用当日收盘价，近似到期结算指数价）。
+		var dayPnl float64
 		keep := positions[:0]
 		for _, pos := range positions {
 			if i < pos.expIdx {
@@ -189,6 +190,7 @@ func Run(bars []Bar, cfg Config, p strategy.Params) Result {
 			payoff := pos.payoff(bar.Close)
 			cash += payoff
 			pnl := payoff - pos.principal
+			dayPnl += pnl
 			tr := Trade{
 				Entry: bars[pos.entryIdx].Date, Expiry: bar.Date,
 				Spot: pos.spot, Strike: pos.strike, AbsYield: pos.absYield,
@@ -203,42 +205,62 @@ func Run(bars []Bar, cfg Config, p strategy.Params) Result {
 		}
 		positions = keep
 
-		// 2) 入场（预热后，每个交易日最多开 1 笔；并发受限）。
+		// 2) 入场（预热后，每个交易日最多开 1 笔；并发与日亏损暂停受限）。
+		dailyLossHit := p.DailyLossPct > 0 && dayPnl <= -p.DailyLossPct*cfg.Capital
 		if i >= cfg.WarmupBars && i+cfg.TenorDays < len(bars) && len(positions) < cfg.MaxConcurrent {
-			est := dayEst
-			best := strategy.Decision{}
-			for _, kp := range cfg.Strikes {
-				d := decideAt(bars[i], i, est, kp, cfg, p)
-				res.Candidates++
-				if d.Action == strategy.ActionSubscribeDual && d.ReasonCode == strategy.ReasonDCYOK {
-					if best.Action != strategy.ActionSubscribeDual || d.Score > best.Score {
-						best = d
-					}
-				} else {
-					res.Rejects[d.ReasonCode]++
-				}
-			}
-			if best.Action == strategy.ActionSubscribeDual {
-				amt := best.SuggestedAmt
-				if amt > cash {
-					amt = math.Floor(cash*100) / 100
-				}
-				if amt >= 1 {
-					if why := portfolioCap(positions, best, amt, bar.Close, cfg, p); why != "" {
-						res.Rejects[why]++
-						amt = 0
+			if dailyLossHit {
+				res.Rejects[strategy.ReasonDailyLossLimit]++
+			} else {
+				est := dayEst
+				best := strategy.Decision{}
+				for _, kp := range cfg.Strikes {
+					d := decideAt(bars[i], i, est, kp, cfg, p)
+					res.Candidates++
+					if d.Action == strategy.ActionSubscribeDual && d.ReasonCode == strategy.ReasonDCYOK {
+						if best.Action != strategy.ActionSubscribeDual || d.Score > best.Score ||
+							(d.Score == best.Score && d.EdgeVsOption > best.EdgeVsOption) {
+							best = d
+						}
+					} else {
+						res.Rejects[d.ReasonCode]++
 					}
 				}
-				if amt >= 1 {
-					cash -= amt
-					positions = append(positions, &openPos{
-						entryIdx: i, expIdx: i + cfg.TenorDays,
-						strike: best.Row.Strike, principal: amt,
-						absYield: best.Row.DcyAbsYield, rv: best.Row.RV30,
-						iv: best.IV, delta: best.Delta, spot: best.Row.Spot,
-						edge: best.EdgeVsOption, reason: best.ReasonCode,
-					})
-					res.Entries++
+				if best.Action == strategy.ActionSubscribeDual {
+					amt := best.SuggestedAmt
+					if amt > cash {
+						amt = math.Floor(cash*100) / 100
+					}
+					if p.DcyTotalPrincipalPct > 0 {
+						var openPrincipal float64
+						for _, pos := range positions {
+							openPrincipal += pos.principal
+						}
+						rem := math.Floor((p.DcyTotalPrincipalPct*cfg.Capital-openPrincipal)*100) / 100
+						if rem < 1 {
+							res.Rejects["total_exposure_cap"]++
+							amt = 0
+						} else if amt > rem {
+							amt = rem
+						}
+					}
+					if amt >= 1 {
+						ivNow := math.Max(est.Entry*cfg.IVFactor, 0.15)
+						if why := portfolioCapAt(positions, best, amt, bar.Close, i, ivNow, cfg, p); why != "" {
+							res.Rejects[why]++
+							amt = 0
+						}
+					}
+					if amt >= 1 {
+						cash -= amt
+						positions = append(positions, &openPos{
+							entryIdx: i, expIdx: i + cfg.TenorDays,
+							strike: best.Row.Strike, principal: amt,
+							absYield: best.Row.DcyAbsYield, rv: best.Row.RV30,
+							iv: best.IV, delta: best.Delta, spot: best.Row.Spot,
+							edge: best.EdgeVsOption, reason: best.ReasonCode,
+						})
+						res.Entries++
+					}
 				}
 			}
 		}
@@ -339,20 +361,37 @@ func Run(bars []Bar, cfg Config, p strategy.Params) Result {
 	return res
 }
 
-// portfolioCap 复刻 executor.checkDCDRisk 的两道组合闸门：
-//
-//	Σ 本金×|delta| ≤ DcyDeltaExposurePct × 资金
-//	Σ 本金×max(0, 1 − 0.7S/K) ≤ StressMaxLossPct × 资金
-//
-// 回放必须带上它们，否则会高估并发（例如 delta=0.30 时真实只允许 1 笔，
-// 而不是 maxConcurrent=3 笔）。返回空串表示通过。
+// portfolioCap 复刻 executor.checkDCDRisk 的组合闸门（静态 delta 口径，兼容单测）。
 func portfolioCap(positions []*openPos, d strategy.Decision, amt, spot float64,
 	cfg Config, p strategy.Params) string {
+	return portfolioCapAt(positions, d, amt, spot, -1, 0, cfg, p)
+}
+
+// portfolioCapAt 复刻 executor.checkDCDRisk 的组合闸门：
+//
+//	Σ 本金×|delta_now| ≤ DcyDeltaExposurePct × 资金（barIdx>=0 时按当日现价与波动率重算）
+//	Σ 本金×max(0, 1 − 0.7S/K) ≤ StressMaxLossPct × 资金
+func portfolioCapAt(positions []*openPos, d strategy.Decision, amt, spot float64,
+	barIdx int, ivNow float64, cfg Config, p strategy.Params) string {
 
 	var deltaSum, stressSum float64
 	for _, pos := range positions {
-		deltaSum += pos.principal * pos.delta
+		posDelta := pos.delta
+		if barIdx >= 0 && spot > 0 && pos.strike > 0 {
+			rem := float64(pos.expIdx-barIdx) / 365
+			vol := ivNow
+			if vol <= 0 {
+				vol = pos.iv
+			}
+			if rem > 0 && vol > 0 {
+				if live := strategy.AbsDeltaPut(spot, pos.strike, rem, vol); live > 0 && !math.IsNaN(live) {
+					posDelta = live
+				}
+			}
+		}
+		deltaSum += pos.principal * posDelta
 	}
+
 	deltaSum += amt * d.Delta
 	if capDelta := p.DcyDeltaExposurePct * cfg.Capital; capDelta > 0 && deltaSum > capDelta {
 		return "delta_exposure_cap"

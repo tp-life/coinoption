@@ -19,6 +19,7 @@ import (
 type cliExec struct {
 	mode, proxy, apiKey, secret, passphrase, storeDir, uly string
 	limitsOverride                                         string
+	noLock                                                 bool
 }
 
 // boot 组装依赖并恢复风控态（纸面单敞口 + 当日提交次数）。
@@ -81,6 +82,7 @@ func (c cliExec) boot() (executor.Mode, *executor.Executor, error) {
 	lim.DCDDeltaExposureUSDT = riskSettings.CapitalUSDT * riskSettings.DcyDeltaExposurePct
 	lim.StressShockPct = riskSettings.StressShockPct / 100
 	lim.StressLossPct = riskSettings.StressMaxLossPct / 100
+	lim.StressMaxLossUSDT = riskSettings.CapitalUSDT * (riskSettings.StressMaxLossPct / 100)
 	g := executor.NewGuard(lim)
 	// 纸面单只在 sim-* 模式恢复。live 只认真实平台仓位（SyncLiveGuard），
 	// 否则以前 sim-local 的纸面单会污染实盘风控，出现「没有真实在持却超限」。
@@ -122,14 +124,18 @@ func (c cliExec) boot() (executor.Mode, *executor.Executor, error) {
 
 // runOrder 执行 --order dcd|opt。
 func (c cliExec) runOrder(kind, productID string, amt, strike, absYield float64, expTime, instID string, sz, limPx float64) error {
-	m, ex, err := c.boot()
+	dir, err := store.ResolveDir(c.storeDir)
 	if err != nil {
 		return err
 	}
-	if lk, lerr := store.AcquireLock(ex.Store().Dir()); lerr != nil {
-		return fmt.Errorf("%w\n   另一个 coinoption 进程正在使用同一份风控状态；确认要让两个进程并存请加 --no-lock", lerr)
-	} else {
+	if lk, lerr := acquireStoreLock(dir, c.noLock); lerr != nil {
+		return lerr
+	} else if lk != nil {
 		defer lk.Close()
+	}
+	m, ex, err := c.boot()
+	if err != nil {
+		return err
 	}
 	fmt.Printf("[执行] 模式 %s\n", m)
 	// live 下单前必须恢复平台真实仓位；恢复失败时拒绝下单，
@@ -244,14 +250,18 @@ func (c cliExec) runPositions() error {
 
 // runSettle 执行 --settle：到期纸面单按当前现价结算。
 func (c cliExec) runSettle() error {
-	_, ex, err := c.boot()
+	dir, err := store.ResolveDir(c.storeDir)
 	if err != nil {
 		return err
 	}
-	if lk, lerr := store.AcquireLock(ex.Store().Dir()); lerr != nil {
+	if lk, lerr := acquireStoreLock(dir, c.noLock); lerr != nil {
 		return lerr
-	} else {
+	} else if lk != nil {
 		defer lk.Close()
+	}
+	_, ex, err := c.boot()
+	if err != nil {
+		return err
 	}
 	settled, settleErr := ex.SettleDue(time.Now())
 	fmt.Println("== 到期扫描（按每笔订单自己的标的现价结算）==")
@@ -288,9 +298,9 @@ func (c cliExec) runResetPaper() error {
 	if err != nil {
 		return err
 	}
-	if lk, lerr := store.AcquireLock(st.Dir()); lerr != nil {
+	if lk, lerr := acquireStoreLock(st.Dir(), c.noLock); lerr != nil {
 		return lerr
-	} else {
+	} else if lk != nil {
 		defer lk.Close()
 	}
 	n, err := st.ClearOpenSim()
@@ -346,17 +356,21 @@ func resolveCLICreds(storeDir, key, secret, passphrase string) (string, string, 
 
 // runRedeemQuote 查询提前赎回报价：展示赎回币种/金额、相对本金的盈亏、有效期。
 func (c cliExec) runRedeemQuote(ordID string) error {
+	dir, err := store.ResolveDir(c.storeDir)
+	if err != nil {
+		return err
+	}
+	if lk, lerr := acquireStoreLock(dir, c.noLock); lerr != nil {
+		return lerr
+	} else if lk != nil {
+		defer lk.Close()
+	}
 	m, ex, err := c.boot()
 	if err != nil {
 		return err
 	}
 	if m != executor.ModeLive {
 		return fmt.Errorf("提前赎回只支持 live 模式（当前 %s）", m)
-	}
-	if lk, lerr := store.AcquireLock(ex.Store().Dir()); lerr != nil {
-		return lerr
-	} else {
-		defer lk.Close()
 	}
 	// 订单信息是「尽力而为」：拿不到也能看报价。
 	var ord *okx.DCDOrder
@@ -396,17 +410,21 @@ func (c cliExec) runRedeem(ordID, quoteID string, yes bool) error {
 	if !yes {
 		return fmt.Errorf("--redeem 会真实赎回并可能产生亏损，请加 --yes 确认")
 	}
+	dir, err := store.ResolveDir(c.storeDir)
+	if err != nil {
+		return err
+	}
+	if lk, lerr := acquireStoreLock(dir, c.noLock); lerr != nil {
+		return lerr
+	} else if lk != nil {
+		defer lk.Close()
+	}
 	m, ex, err := c.boot()
 	if err != nil {
 		return err
 	}
 	if m != executor.ModeLive {
 		return fmt.Errorf("提前赎回只支持 live 模式（当前 %s）", m)
-	}
-	if lk, lerr := store.AcquireLock(ex.Store().Dir()); lerr != nil {
-		return lerr
-	} else {
-		defer lk.Close()
 	}
 	now := time.Now()
 	if ord, oerr := ex.DCDOrder(ordID); oerr == nil {

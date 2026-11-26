@@ -88,6 +88,23 @@ func TestIVHistoryDropsOldSamples(t *testing.T) {
 	if got := h.Count("BTC-USDT"); got != 1 {
 		t.Fatalf("应只保留 1 条有效样本，实际 %d", got)
 	}
+	if w := h.Warn(); w != "" {
+		t.Fatalf("过期样本淘汰不应触发解析告警: %q", w)
+	}
+}
+
+// 回归：限速窗口内实时 IV 飙升时，Observe 必须立刻返回新 IV 的分位，不能卡在 55 分钟前的缓存。
+func TestIVHistoryObserveReflectsLiveIVJump(t *testing.T) {
+	h := NewIVHistory("")
+	now := time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
+	for i := 0; i < 60; i++ {
+		h.Observe(now.Add(-time.Duration(60-i)*3*time.Hour), "BTC-USDT", 0.30+0.005*float64(i))
+	}
+	lowPct := h.Observe(now, "BTC-USDT", 0.31)
+	highPct := h.Observe(now.Add(5*time.Minute), "BTC-USDT", 0.90)
+	if !(highPct > lowPct+50) {
+		t.Fatalf("实时 IV 跳升应立即反映在分位: low=%.1f high=%.1f", lowPct, highPct)
+	}
 }
 
 // 分位计算对边界值单调。

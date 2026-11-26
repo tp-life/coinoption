@@ -433,3 +433,56 @@ func TestZeroObjectDecodeRejected(t *testing.T) {
 		t.Fatal("null 应返回解码错误")
 	}
 }
+
+// 回归：WithProxy 必须同时配置写请求客户端 httpWrite，否则下单请求会绕过代理直连。
+func TestWithProxyAppliesToWriteClient(t *testing.T) {
+	c := NewClient(WithProxy("http://127.0.0.1:7890"))
+	if c.http.Transport == nil || c.httpWrite.Transport == nil {
+		t.Fatalf("http/httpWrite transport 未配置代理: read=%v write=%v", c.http.Transport, c.httpWrite.Transport)
+	}
+	if c.http.Transport != c.httpWrite.Transport {
+		t.Fatal("httpWrite 应共享已配置代理的 Transport")
+	}
+}
+
+// 回归：DCDQuote / DCDOrder 的数值字段必须兼容空字符串与裸数字，不能因 ,string 失败。
+func TestDCDQuoteAndOrderFlexibleJSON(t *testing.T) {
+	var q DCDQuote
+	if err := json.Unmarshal([]byte(`{"quoteId":"q1","absYield":0.015,"annualizedYield":"0.25","notionalSz":100,"idxPx":85000.5,"interestAccrualTime":"","validUntil":1790000000000}`), &q); err != nil {
+		t.Fatalf("DCDQuote unmarshal: %v", err)
+	}
+	if float64(q.AbsYield) != 0.015 || int64(q.ValidUntil) != 1790000000000 || string(q.NotionalSz) != "100" || string(q.IdxPx) != "85000.5" {
+		t.Fatalf("DCDQuote fields: %+v", q)
+	}
+	var o DCDOrder
+	if err := json.Unmarshal([]byte(`{"ordId":"o1","expTime":"1790000000000","cTime":1780000000000,"uTime":""}`), &o); err != nil {
+		t.Fatalf("DCDOrder unmarshal: %v", err)
+	}
+	if int64(o.ExpTime) != 1790000000000 || int64(o.CTime) != 1780000000000 || int64(o.UTime) != 0 {
+		t.Fatalf("DCDOrder fields: %+v", o)
+	}
+}
+
+// 回归：DCDQuoteRequest 极小数值不得序列化为科学计数法（如 "5e-05"），
+// 且 PostDCDTrade 必须识别业务子错误码 sCode != "0"。
+func TestDCDQuoteNoScientificAndTradeSCodeCheck(t *testing.T) {
+	bb, err := json.Marshal(DCDQuoteRequest{
+		ProductID: "BTC-USDT-260501-90000-C", NotionalSz: 0.00005, NotionalCcy: "BTC",
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(bb), `"notionalSz":"0.00005"`) {
+		t.Fatalf("notionalSz 应为普通小数字符串，实际 %s", string(bb))
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, jsonCode("0", `[{"ordId":"","state":"rejected","sCode":"59001","sMsg":"quote expired"}]`))
+	}))
+	defer srv.Close()
+	c := testClient(t, srv.URL)
+	c.dcdGap = 0
+	if _, err := c.PostDCDTrade("q1"); err == nil || !strings.Contains(err.Error(), "59001") {
+		t.Fatalf("sCode 非零应返回拒绝错误，实际 %v", err)
+	}
+}

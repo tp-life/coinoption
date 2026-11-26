@@ -58,6 +58,9 @@ type autoEngine struct {
 	// submitMu 手动/自动共用的提交锁：两边同时下单会绕过「同产品只做一次」
 	// 和 check-then-submit 的原子性（此前 orderMu 只包住手动 handler）。
 	submitMu *sync.Mutex
+
+	stopCh   chan struct{}
+	stopOnce sync.Once
 }
 
 type autoOrder struct {
@@ -85,6 +88,7 @@ func newAutoEngine(trader Trader, f *cachedFetcher, uly string, p strategy.Param
 		fetcher:  f,
 		uly:      uly,
 		submitMu: &sync.Mutex{},
+		stopCh:   make(chan struct{}),
 	}
 	if len(failStores) > 0 {
 		eng.failStore = failStores[0]
@@ -182,11 +186,25 @@ func (e *autoEngine) SetParams(p strategy.Params) {
 	e.params = p
 }
 
+func (e *autoEngine) Close() {
+	if e == nil {
+		return
+	}
+	e.stopOnce.Do(func() {
+		close(e.stopCh)
+	})
+}
+
 func (e *autoEngine) run() {
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
-	for range t.C {
-		e.step()
+	for {
+		select {
+		case <-e.stopCh:
+			return
+		case <-t.C:
+			e.step()
+		}
 	}
 }
 
@@ -214,11 +232,19 @@ func (e *autoEngine) step() {
 		s.SettleDueQuiet()
 	}
 	// live：定期用平台真实仓位整体替换敞口（到期/平仓后额度自动回收）。
-	if e.trader.Mode() == executor.ModeLive && time.Since(e.lastLiveSync) >= 5*time.Minute {
-		e.lastLiveSync = time.Now()
-		if s, ok := e.trader.(interface{ SyncLiveGuard() (string, error) }); ok {
-			if _, err := s.SyncLiveGuard(); err != nil {
-				e.recordFailure("live", "guard", err.Error(), "")
+	if e.trader.Mode() == executor.ModeLive {
+		needSync := false
+		e.mu.Lock()
+		if time.Since(e.lastLiveSync) >= 5*time.Minute {
+			e.lastLiveSync = time.Now()
+			needSync = true
+		}
+		e.mu.Unlock()
+		if needSync {
+			if s, ok := e.trader.(interface{ SyncLiveGuard() (string, error) }); ok {
+				if _, err := s.SyncLiveGuard(); err != nil {
+					e.recordFailure("live", "guard", err.Error(), "")
+				}
 			}
 		}
 	}
@@ -320,12 +346,11 @@ func (e *autoEngine) recordFailure(kind, ref, reason, detail string) {
 	}, now)
 	rows := append([]store.AutoFailure(nil), e.failures...)
 	fs := e.failStore
-	e.mu.Unlock()
-
-	// 落盘是诊断辅助：失败不能反过来影响自动执行本身。
+	// 在锁内落盘：保证内存视图与磁盘一致，且并发失败写入不会乱序覆盖。
 	if fs != nil {
 		_ = fs.SaveAutoFailures(rows)
 	}
+	e.mu.Unlock()
 }
 
 // Failures 最近的自动失败记录，最新在前（最多 store.AutoFailureLimit 条）。
@@ -498,7 +523,7 @@ func (e *autoEngine) candidate(snap *market.Snapshot, done map[string]bool, p st
 				amt = float64(prod.MaxSize)
 			}
 			if prod.StepSz > 0 {
-				amt = math.Floor(amt/float64(prod.StepSz)) * float64(prod.StepSz)
+				amt = math.Floor(amt/float64(prod.StepSz)+1e-9) * float64(prod.StepSz)
 			}
 			if amt <= 0 || (prod.MinSize > 0 && amt < float64(prod.MinSize)) {
 				continue

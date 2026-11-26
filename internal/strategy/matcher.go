@@ -41,8 +41,8 @@ func buildOptQuotes(instruments []okx.Instrument, tickers []okx.OptionTicker, re
 	}
 	out := make([]OptQuote, 0, len(tickers))
 	for _, t := range tickers {
-		if requireBid && t.BidPx == "" {
-			continue // 买盘为空 → 无法做卖方
+		if requireBid && !hasPositiveBid(t.BidPx) {
+			continue // 买盘为空或 0 → 无法做卖方
 		}
 		uly, strike, optType, ymd, ok := parseOptInstID(t.InstID)
 		if !ok {
@@ -148,6 +148,7 @@ func MatchWithGreeks(dcds []okx.DCDProduct, instruments []okx.Instrument, ticker
 			Spot:        spotPrice,
 			DcyAPR:      NormalizeYield(float64(d.AnnualizedYield), float64(d.AbsYield), days),
 			DcyAbsYield: float64(d.AbsYield),
+			IVPct:       -1,
 		}
 		if row.Days < 0 || row.DcyAPR <= 0 {
 			rows = append(rows, row) // 已到期/无报价产品不参与决策
@@ -189,7 +190,7 @@ func MatchWithGreeks(dcds []okx.DCDProduct, instruments []okx.Instrument, ticker
 			if exact {
 				exactAny = true
 			}
-			if q.BidPx == "" || !exact {
+			if !hasPositiveBid(q.BidPx) || !exact {
 				continue
 			}
 			if !found || preferOpt(pk, best, row.InvestCcy) {
@@ -233,6 +234,7 @@ func MatchWithGreeks(dcds []okx.DCDProduct, instruments []okx.Instrument, ticker
 			row.OptSettleCcy = best.q.SettleCcy
 			row.StrikeErrPct = strikeGapPct(best.q.Strike, float64(d.Strike), spotPrice)
 			row.OptCtVal = best.q.CtVal
+			row.SettleMismatch = settlePickRank(best.q, row.InvestCcy) != 0
 			rows = append(rows, row)
 			continue
 		}
@@ -309,6 +311,13 @@ func preferOpt(a, b optPick, investCcy string) bool {
 	if a.strikeGap != b.strikeGap {
 		return a.strikeGap < b.strikeGap
 	}
+	// 同日/≤12h 窗口内（如 DCY 16:00 vs 期权 08:00），优先匹配与投资币种同本位的合约，
+	// 避免币本位合约仅因时刻更近而压过同日同价的 U 本位合约导致误判 settle_mismatch。
+	if a.dayGap <= 0.5 && b.dayGap <= 0.5 {
+		if ka, kb := settlePickRank(a.q, investCcy), settlePickRank(b.q, investCcy); ka != kb {
+			return ka < kb
+		}
+	}
 	if a.dayGap != b.dayGap {
 		return a.dayGap < b.dayGap
 	}
@@ -316,6 +325,11 @@ func preferOpt(a, b optPick, investCcy string) bool {
 		return ka < kb
 	}
 	return a.q.InstID < b.q.InstID
+}
+
+func hasPositiveBid(raw string) bool {
+	v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	return err == nil && v > 0
 }
 
 // settlePickRank 与投资币种同本位的期权排前面：低买（投入 USDT）优先 U 本位，

@@ -87,7 +87,7 @@ func CheckRedeemable(o okx.DCDOrder, now time.Time) error {
 	if end > 0 && now.UnixMilli() > end {
 		return fmt.Errorf("已过赎回窗口：%s 截止", time.UnixMilli(end).Local().Format("2006-01-02 15:04"))
 	}
-	if o.ExpTime > 0 && now.UnixMilli() > o.ExpTime-3600_000 {
+	if o.ExpTime > 0 && now.UnixMilli() > int64(o.ExpTime)-3600_000 {
 		return fmt.Errorf("距到期不足 1 小时，无法提前赎回")
 	}
 	switch strings.ToLower(strings.TrimSpace(o.State)) {

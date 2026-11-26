@@ -198,3 +198,30 @@ func TestMedianPutIV(t *testing.T) {
 		t.Fatalf("空链应返回 0，实际 %v", got)
 	}
 }
+
+// 回归：真实 OKX /market/tickers 不带 optType/expTime/bidVol，
+// medianPutIVWithMeta 必须能从 instruments / instId / opt-summary 补齐并算出中位数。
+func TestMedianPutIVWithRealOKXShape(t *testing.T) {
+	now := time.Date(2026, 11, 6, 8, 0, 0, 0, time.UTC)
+	expMS := strconv.FormatInt(now.Add(15*24*time.Hour).UnixMilli(), 10)
+	ins := []okx.Instrument{
+		{InstID: "BTC-USD_UM-261121-70000-P", OptType: "P", ExpTime: expMS},
+		{InstID: "BTC-USD_UM-261121-75000-P", OptType: "P", ExpTime: expMS},
+		{InstID: "BTC-USD_UM-261121-90000-C", OptType: "C", ExpTime: expMS},
+	}
+	// 真实 tickers 只有 instId / bidPx，无 optType/expTime/bidVol
+	tks := []okx.OptionTicker{
+		{InstID: "BTC-USD_UM-261121-70000-P", BidPx: "500"},
+		{InstID: "BTC-USD_UM-261121-75000-P", BidPx: "900"},
+		{InstID: "BTC-USD_UM-261121-90000-C", BidPx: "400"},
+	}
+	summaryIV := map[string]float64{
+		"BTC-USD_UM-261121-70000-P": 0.50,
+		"BTC-USD_UM-261121-75000-P": 0.70,
+		"BTC-USD_UM-261121-90000-C": 0.99,
+	}
+	got := medianPutIVWithMeta(tks, ins, summaryIV, now, 10, 30)
+	if math.Abs(got-0.60) > 1e-9 {
+		t.Fatalf("real OKX shape median IV = %v, want 0.60", got)
+	}
+}

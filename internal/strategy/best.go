@@ -13,7 +13,7 @@ func BestDCY(ds []Decision) (Decision, bool) {
 		if d.Action != ActionSubscribeDual || d.ReasonCode != ReasonDCYOK {
 			continue
 		}
-		if !found || d.Score > best.Score {
+		if !found || d.Score > best.Score || (d.Score == best.Score && d.EdgeVsOption > best.EdgeVsOption) {
 			best = d
 			found = true
 		}

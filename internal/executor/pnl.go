@@ -69,7 +69,7 @@ func (e *Executor) computeRealizedPnLToday(now time.Time) (float64, error) {
 		if d.UTime <= 0 {
 			continue
 		}
-		ts := time.UnixMilli(d.UTime).UTC()
+		ts := time.UnixMilli(int64(d.UTime)).UTC()
 		if ts.Before(start) || ts.After(now) {
 			continue
 		}

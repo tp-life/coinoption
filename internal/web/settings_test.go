@@ -623,3 +623,33 @@ func TestIsLoopbackRequest(t *testing.T) {
 		}
 	}
 }
+
+// 回归：保存无关设置（如 capitalUsdt）时，若请求未携带 autoTrade，不得意外开启或重置自动引擎。
+func TestSaveSettingsWithoutAutoTradeKeepsEngineState(t *testing.T) {
+	fs := &fakeSettingsStore{st: store.DefaultSettings(), init: true}
+	fs.st.AutoTrade = true // 模拟磁盘为 true 但运行期因安全原因处于关闭态
+	tr := &fakeTrader{mode: executor.ModeSimLocal}
+	ts := newTradeServerOpts(t, &fakeFetcher{snap: testSnap()},
+		WithTrader(tr), WithSettingsStore(fs), WithAutoTrade(false))
+
+	code, body := postJSON(t, ts.URL+"/api/settings", `{"capitalUsdt":8000}`)
+	if code != http.StatusOK {
+		t.Fatalf("save = %d: %s", code, body)
+	}
+	var got settingsResponse
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if got.AutoTrade {
+		t.Fatal("未提交 autoTrade 字段时不应把关闭中的自动引擎打开")
+	}
+}
+
+// 回归：/api/decisions 必须校验 uly，防止非法标的穿透到行情层。
+func TestAPIDecisionsRejectsInvalidUly(t *testing.T) {
+	ts := newTestServer(t, &fakeFetcher{snap: testSnap()})
+	code, _ := get(t, ts.URL+"/api/decisions?uly=../BAD")
+	if code != http.StatusBadRequest {
+		t.Fatalf("非法 uly 应返回 400，实际 %d", code)
+	}
+}

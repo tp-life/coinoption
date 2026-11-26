@@ -880,13 +880,13 @@ func TestApplySettingsRespectsLimitsOverride(t *testing.T) {
 	settings.CapitalUSDT = 1000
 
 	// 无 override：SetCapital 生效（单笔 = 1000×40% = 400）。
-	applySettings(serverConfig{trader: tr}, c, settings)
+	applySettings(serverConfig{trader: tr}, c, settings, false)
 	if per := tr.currentLimits().PerOrderUSDT; per != 400 {
 		t.Fatalf("未覆盖时应按资金派生单笔 400，实际 %v", per)
 	}
 	// 有 override：保持原上限不变。
 	before := tr.currentLimits()
-	applySettings(serverConfig{trader: tr, limitsOverride: true}, c, settings)
+	applySettings(serverConfig{trader: tr, limitsOverride: true}, c, settings, false)
 	if after := tr.currentLimits(); after != before {
 		t.Fatalf("--limits 覆盖时不应改动上限: before=%+v after=%+v", before, after)
 	}
